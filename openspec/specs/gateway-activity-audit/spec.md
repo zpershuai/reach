@@ -54,9 +54,9 @@ Each event SHALL carry an ingress client label and type:
 - `mcp-http`: from the HTTP MCP `initialize` `clientInfo` name and version.
 - `controller`: from an optional `X-Reach-Client` header, at most 64 printable characters, defaulting to `Controller API`.
 - `engine`: for heartbeats.
-- `console`: for administrator actions.
+- `console`: for console account actions, labelled with the acting username; actions without a signed-in account, such as setup or the offline password reset, use `Setup` or `Host CLI`.
 
-Self-reported labels MUST be marked as unverified.
+Self-reported labels MUST be marked as unverified. Console labels come from the authenticated session and MUST be marked as verified.
 
 #### Scenario: Remote MCP client
 - **WHEN** an HTTP MCP session initialized with `clientInfo` `{name:"grok-bot", version:"1.2"}` calls `fs_read`
@@ -65,6 +65,10 @@ Self-reported labels MUST be marked as unverified.
 #### Scenario: Oversized client header
 - **WHEN** a controller sends an `X-Reach-Client` header longer than 64 characters or containing control characters
 - **THEN** the label falls back to `Controller API` and the request is otherwise processed normally
+
+#### Scenario: Admin removes a device
+- **WHEN** signed-in admin `alice` removes Engine `nas-01`
+- **THEN** the `admin.action` event carries client type `console`, label `alice` and `verified:true`
 
 ### Requirement: Live event stream
 The Gateway SHALL serve `GET /api/console/events` as `text/event-stream` to signed-in console sessions. It MUST replay buffered events after a `Last-Event-ID` header, from a buffer of at least the latest 1,000 events, and send a heartbeat comment at least every 20 seconds. A slow subscriber MUST be dropped rather than block the data plane.
