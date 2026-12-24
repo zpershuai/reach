@@ -156,3 +156,7 @@ ssh deploy@gateway.example.com 'journalctl -u caddy -n 50 --no-pager'
 For HTTP diagnostics, add `REACH_HTTP_LOG=1` to remote `gateway.env` and run `docker compose up -d gateway` to recreate the service. Plain `restart` does not reload env. Logs contain paths, status and duration, excluding Authorization and session-token query parameters. If Caddy access logging is enabled separately, check its handling of sensitive data too.
 
 See [Operations](operations.md) for upgrades and rollback.
+
+## Managed skills
+
+Upgrade Gateway first and back up its private data before migration. Persistent authenticated installations support device polling on `/engine/skills/sync` and `/engine/skills/package`. Route both POST endpoints to the Gateway without redirects. Publish a validated text package under Skills and select a revision under Devices. Up to 512 releases can be stored. Publishing does not change device targets. A pending target survives disconnection and restarts. Only device confirmation enables the first installation. Failed downloads retain the previous version. Removal blocks access immediately. A local-only Engine can acknowledge a withdrawal and free the target slot. If a download may have reached disk, the Gateway remembers the name and requests cleanup when management resumes. Re-enable the original managed directory to erase that copy. If both sources are disabled, polling stops. Uninstall before disabling sync. To downgrade, restore a matching database backup and reconcile later credential revocations before reopening access.

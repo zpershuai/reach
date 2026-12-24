@@ -599,3 +599,74 @@ test("a demotion or revocation while a request body is still arriving stops its 
     assert.equal(f.gateway.registry.engines.has("engine-late"), false, "no device was created by the demoted request");
   } finally { await f.close(); }
 });
+
+test("skill management enforces administrator, CSRF, freshness and Engine credentials", async () => {
+  const f = await fixture();
+  try {
+    await f.setup();
+    const body = { files: [{ path: "SKILL.md", content: "---\nname: report\ndescription: example\n---\nprivate skill marker" }] };
+    const post = async (token: string, data: unknown) =>
+      fetch(f.base + "/engine/skills/sync", {
+        method: "POST",
+        headers: { authorization: "Bearer " + token },
+        body: JSON.stringify(data),
+      });
+    const input = { sequence: 0, local: true, managed: true, skills: [], errors: [], applied: 0 };
+    assert.equal((await post(f.controllerToken, input)).status, 401);
+    assert.equal((await post("e".repeat(48), input)).status, 200);
+    assert.equal((await post("e".repeat(48), input)).status, 409);
+    assert.equal((await post("e".repeat(48), "x".repeat(65536))).status, 413);
+    assert.equal((await f.call("skills/publish", body, { "x-csrf-token": "invalid" })).response.status, 403);
+    assert.equal((await f.call("skills/publish", body, { origin: "https://other.example.com" })).response.status, 403);
+    const release = await f.call("skills/publish", body);
+    assert.equal(release.response.status, 200);
+    const url = "skills/body?name=report&revision=" + release.data.revision;
+    assert.deepEqual((await f.call(url)).data, body);
+    assert.equal(
+      (await f.call("skills/target", { engineId: "engine-a", generation: 0, name: "report", revision: release.data.revision }))
+        .response.status,
+      200,
+    );
+    assert.equal(
+      (await f.call("users", { username: "viewer", password: "a long viewer password", role: "user" })).response.status,
+      201,
+    );
+    f.advance(601000);
+    assert.equal((await f.call("skills/publish", body)).data.code, "REAUTH_REQUIRED");
+    await f.signInAs("viewer", "a long viewer password");
+    assert.equal((await f.call(url)).data.code, "ROLE_FORBIDDEN");
+    assert.equal((await f.call("skills/publish", body)).data.code, "ROLE_FORBIDDEN");
+    assert(!JSON.stringify((await f.call("skills")).data).includes("private skill marker"));
+    assert(!JSON.stringify(f.logs).includes("private skill marker"));
+  } finally {
+    await f.close();
+  }
+});
+
+test("skill endpoints audit authentication failures only, once per route", async () => {
+  const f = await fixture();
+  try {
+    const paths = ["/engine/skills/sync", "/engine/skills/package"];
+    const headers = { authorization: "Bearer " + "e".repeat(48) };
+    const failures = () =>
+      f.gateway
+        .events!.replay(0)
+        .filter((e) => e.type === "auth.failed")
+        .map((e) => e.path);
+    for (const path of paths) {
+      const url = f.base + path;
+      const get = await fetch(url, { headers });
+      assert.equal(get.status, 405);
+      assert.equal(get.headers.get("allow"), "POST");
+      assert.equal((await fetch(url + "?other=1", { method: "POST", headers })).status, 400);
+    }
+    assert.deepEqual(failures(), []);
+    for (const path of paths) {
+      const response = await fetch(f.base + path, { method: "POST", headers: { authorization: "Bearer " + f.controllerToken } });
+      assert.equal(response.status, 401);
+    }
+    assert.deepEqual(failures(), paths);
+  } finally {
+    await f.close();
+  }
+});

@@ -19,10 +19,12 @@ import { fileURLToPath } from "node:url";
 import { ClientAuthorization } from "./client-authorization.js";
 import type { EngineApi, EngineStatus } from "./mcp/in-process.js";
 
+const demoKey = { source: "local", name: "report", revision: "a".repeat(64) };
+const demoInventory = [demoKey, { ...demoKey, source: "managed" }].map(k => ({ ...k, description: "example" }));
 const owner = "c".repeat(48);
 const engineTokens = { "engine-a": "e".repeat(48), "engine-b": "f".repeat(48) };
 
-async function fixture(options: { realClock?: boolean; executorLifetime?: number } = {}) {
+async function fixture(options: { realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "reach-scoped-clients-"));
   let now = Date.now();
   const clock = () => options.realClock ? Date.now() : now;
@@ -34,13 +36,13 @@ async function fixture(options: { realClock?: boolean; executorLifetime?: number
     reader: access.create("Reader fixture", now + 60_000, read),
     other: access.create("Other reader fixture", now + 60_000, read),
     writer: access.create("Writer fixture", now + 60_000, write),
-    otherWriter: access.create("Other writer fixture", now + 60_000, write),
+    otherWriter: access.create(options.skills ? "Writer fixture" : "Other writer fixture", now + 60_000, write),
     empty: access.create("Empty fixture", now + 60_000),
     executor: access.create("Executor fixture", now + (options.executorLifetime ?? 60_000), [{ engineId: "engine-a", workspace: "scripts", read: false, write: false, execute: true }]),
     otherExecutor: access.create("Other executor fixture", now + 60_000, [{ engineId: "engine-a", workspace: "scripts", read: false, write: false, execute: true }]),
   };
   access.close(); store.close();
-  const gateway = createGateway({ logger: () => {}, now: clock,
+  const gateway = createGateway({ logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
     authentication: { controllerToken: owner, engineToken: engineTokens["engine-a"], engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: engineTokens["engine-b"] }],
     console: { dataDir: directory, publicOrigin: "https://gateway.example.com", setupToken: "fixture-setup", trustedProxies: [], retentionDays: 30 },
@@ -89,6 +91,9 @@ async function fixture(options: { realClock?: boolean; executorLifetime?: number
         const method = message.method === "tool.call" ? message.params.name : message.method;
         const params = message.method === "tool.call" ? message.params.arguments : message.params;
         let result: Record<string, unknown> = { content: "fixture", revision: "a".repeat(64) };
+        if (method === "skill.list") result = { skills: demoInventory };
+        if (method === "skill.get") result = { ...demoKey, content: "private body", references: ["references/a"] };
+        if (method === "skill.read_file") result = { ...demoKey, content: "private ref", path: "references/a" };
         if (method === "process.run") {
           const processId = randomUUID();
           result = { processId, launchId: params.launchId, workspace: params.workspace, script: params.script, state: "running", startedAt: new Date().toISOString(), deadlineAt: new Date(Date.now() + 60_000).toISOString(), endedAt: null, exitCode: null, signal: null, reason: null };
@@ -96,14 +101,16 @@ async function fixture(options: { realClock?: boolean; executorLifetime?: number
         } else if (method === "process.list") result = { processes: [...tasks.values()], nextCursor: null };
         else if (method === "process.status" || method === "process.stop") result = tasks.get(params.processId) ?? [...tasks.values()].find(task => task.launchId === params.launchId) ?? {};
         else if (method === "process.logs") result = { records: [], nextCursor: "fixture", eof: false, truncated: false };
-        socket.send(JSON.stringify({ type: "response", requestId: message.requestId, result }));
+        const respond = () => socket.send(JSON.stringify({ type: "response", requestId: message.requestId, result }));
+        if (method === "skill.get" && options.holdSkill) void options.holdSkill.then(respond);
+        else respond();
       } else if (message.type === "session.close") {
         socket.send(JSON.stringify({ type: "session.closed", sessionId: lease.sessionId, reason: "agent_requested" }));
         socket.close();
       }
     });
     socket.send(JSON.stringify({ type: "session.ready", protocol: "reach-rpc", version: "1.0", sessionId: lease.sessionId, engineId, engineVersion: "1.2.3",
-      workspaces: ["docs", "private", "scripts"], processWorkspaces: ["scripts"], methods: ["fs.read", "fs.write", "fs.edit", "process.run", "process.status", "process.logs", "process.stop"] }));
+      workspaces: ["docs", "private", "scripts"], processWorkspaces: ["scripts"], methods: [...(options.skills ? ["skill.list", "skill.get", "skill.read_file"] : []), "fs.read", "fs.write", "fs.edit", "process.run", "process.status", "process.logs", "process.stop"] }));
     await waitFor(async () => (await status(owner, engineId)).status === "ready");
     return socket;
   };
@@ -119,7 +126,7 @@ async function fixture(options: { realClock?: boolean; executorLifetime?: number
     assert.equal(notified.status, 202);
     return { request, tool: (name: string, args: unknown = {}) => request("tools/call", { name, arguments: args }), sessionHeaders };
   };
-  return { directory, url, clients, forwarded, post, status, waitFor, engine, rpc, mcp, consoleCall, setup, advance: (ms: number) => { now += ms; },
+  return { directory, url, clients, events: gateway.events!, forwarded, post, status, waitFor, engine, rpc, mcp, consoleCall, setup, advance: (ms: number) => { now += ms; },
     setPolicy: (id: string, permissions: unknown) => {
       const database = new ConsoleStore(directory); const manager = new ClientAccess(database, () => now, () => {});
       try { manager.setPolicy(id, permissions); } finally { manager.close(); database.close(); }
@@ -442,6 +449,425 @@ test("a scoped Gateway execution grant cannot enable a real Engine's locally dis
       await Promise.race([exited, delay(2000)]);
       if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
     }
+    await f.close();
+  }
+});
+
+async function assignDemo(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.setup();
+  const r = await f.post(engineTokens["engine-a"], "/engine/skills/sync", {
+    sequence: 0,
+    applied: 0,
+    managed: true,
+    local: true,
+    errors: [],
+    skills: demoInventory,
+  });
+  assert.equal(r.status, 200);
+  await f.consoleCall("skills/assign", {
+    principalId: f.clients.reader.client.id,
+    policyRevision: 1,
+    skill: { ...demoKey, engineId: "engine-a" },
+    enabled: true,
+  });
+}
+test("skill policy filters wrapped calls, hides namesakes and checks late revocation", async () => {
+  let resume!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const hold = { promise, resolve: resume };
+  const f = await fixture({ skills: true, holdSkill: hold.promise });
+  try {
+    await assignDemo(f);
+    const { token, client } = f.clients.reader;
+    await f.post(token, "/session/open", {});
+    await f.engine();
+    const rpc = async (method: string, params: Record<string, unknown>) =>
+      (await (await f.rpc(token, method, params)).json()) as any;
+    assert.deepEqual((await rpc("skill.list", {})).result.skills, [demoInventory[0]]);
+    assert.equal(
+      (await rpc("tool.call", { name: "skill.read_file", arguments: { ...demoKey, path: "references/a" } })).result.content,
+      "private ref",
+    );
+    const n = f.forwarded.length;
+    for (const k of [
+      { ...demoKey, source: "managed" },
+      { ...demoKey, name: "missing" },
+      { ...demoKey, revision: "b".repeat(64) },
+    ]) {
+      assert.equal((await rpc("skill.get", k)).error.code, "SKILL_NOT_FOUND");
+      assert.equal((await rpc("tool.call", { name: "skill.get", arguments: k })).error.code, "SKILL_NOT_FOUND");
+    }
+    assert.equal((await rpc("tool.call", { name: "tool.call", arguments: {} })).error.code, "INVALID_PARAMS");
+    assert.equal(f.forwarded.length, n);
+    assert(!(await f.status(f.clients.other.token)).methods.includes("skill.get"));
+    assert((await f.status(owner)).methods.includes("skill.get"));
+    const pending = rpc("skill.get", demoKey);
+    await f.waitFor(async () => f.forwarded.length > n);
+    f.setPolicy(client.id, []);
+    hold.resolve();
+    assert(!JSON.stringify(await pending).includes("private body"));
+  } finally {
+    hold.resolve();
+    await f.close();
+  }
+});
+
+test("HTTP skills use the owned ready session, mask metadata and invalidate cached access", async () => {
+  const f = await fixture({ skills: true });
+  try {
+    await assignDemo(f);
+    const client = await f.mcp(f.clients.reader.token),
+      other = await f.mcp(f.clients.other.token);
+    assert(!(await (await other.request("tools/list")).text()).includes("list_skills"));
+    const tools = ((await (await client.request("tools/list")).json()) as any).result.tools;
+    for (const name of ["list_skills", "get_skill", "read_skill_file"])
+      assert(tools.find((t: any) => t.name === name).inputSchema.required.includes("deviceId"));
+    const deviceId = "engine-a";
+    const tool = async (name: string, args = {}) =>
+      ((await (await client.tool(name, { deviceId, ...args })).json()) as any).result.content[0].text;
+    assert.equal(JSON.parse(await tool("list_skills")).status, "connecting");
+    await f.engine();
+    assert.deepEqual(JSON.parse(await tool("list_skills")).skills, [demoInventory[0]]);
+    assert.equal(JSON.parse(await tool("get_skill", demoKey)).content, "private body");
+    assert.equal(JSON.parse(await tool("read_skill_file", { ...demoKey, path: "references/a" })).content, "private ref");
+    await f.consoleCall("skills/assign", {
+      principalId: f.clients.reader.client.id,
+      policyRevision: 2,
+      skill: { ...demoKey, engineId: deviceId },
+      enabled: false,
+    });
+    assert(!(await (await client.tool("get_skill", { deviceId, ...demoKey })).text()).includes("private body"));
+  } finally {
+    await f.close();
+  }
+});
+for (const toolMode of ["static", "dynamic"] as const)
+  test("stdio skills " + toolMode, async () => {
+    const f = await fixture({ skills: true });
+    const replies: any[] = [];
+    const server = new McpServer(
+      {
+        devices: [{ id: "fixture", engineId: "engine-a", gatewayUrl: f.url, controllerToken: f.clients.reader.token }],
+        toolMode,
+        readyTimeoutMs: 4000,
+        readyPollMs: 5,
+        renewSkewMs: 60000,
+        requestTimeoutMs: 2000,
+      },
+      (m) => replies.push(m),
+    );
+    const request = async (id: number, method: string, params = {}) => {
+      await server.receive({ jsonrpc: "2.0", id, method, params });
+      return replies.find((r) => r.id === id).result;
+    };
+    try {
+      await assignDemo(f);
+      await request(1, "initialize");
+      assert(!(await request(2, "tools/list")).tools.some((t: any) => t.name === "skill.list"));
+      const open = request(3, "tools/call", { name: "list_workspaces", arguments: { deviceId: "fixture" } });
+      await f.waitFor(async () => (await f.status(owner)).status === "wanted");
+      await f.engine();
+      await open;
+      const tool = (await request(4, "tools/list")).tools.find((t: any) => t.name === "skill.get");
+      assert.equal(tool.inputSchema.required.includes("deviceId"), toolMode === "static");
+      const extra = toolMode === "static" ? { deviceId: "fixture" } : {};
+      const result = await request(5, "tools/call", { name: "skill.get", arguments: { ...extra, ...demoKey } });
+      assert.equal(JSON.parse(result.content[0].text).content, "private body");
+      if (toolMode === "static") assert((await request(6, "tools/call", { name: "skill.get", arguments: demoKey })).isError);
+      await request(7, "tools/call", { name: "session.close", arguments: extra });
+      assert(!(await request(8, "tools/list")).tools.some((t: any) => t.name === "skill.get"));
+    } finally {
+      await server.shutdown();
+      await f.close();
+    }
+  });
+
+test("two real Engines isolate local and managed skills across REST, MCP HTTP and stdio", { timeout: 28000 }, async () => {
+  const f = await fixture({ realClock: true, skills: true });
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const binary = join(root, "target/debug/engine");
+  if (!existsSync(binary)) execFileSync("cargo", ["build", "--quiet", "--locked", "--bin", "engine"], { cwd: root });
+  const devices = ["engine-a", "engine-b"] as const;
+  const children = new Map<string, ReturnType<typeof spawn>>();
+  async function stop(id: string) {
+    const child = children.get(id);
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, "exit");
+      child.kill("SIGTERM");
+      await closed;
+    }
+    children.delete(id);
+  }
+  const content = (text: string) => "---\nname: report\ndescription: Report\n---\n" + text;
+  const publish = (text: string) =>
+    f.consoleCall("skills/publish", {
+      files: [
+        { path: "SKILL.md", content: content(text) },
+        { path: "references/info.md", content: text },
+      ],
+    });
+  const target = (engineId: string, generation: number, revision: string | null) =>
+    f.consoleCall("skills/target", { engineId, name: "report", generation, revision });
+  const snapshot = () => f.consoleCall("skills");
+  const start = async (id: (typeof devices)[number]) => {
+    const dir = join(f.directory, id);
+    for (const name of ["docs", "local/report", "managed"]) mkdirSync(join(dir, name), { recursive: true });
+    writeFileSync(join(dir, "local/report/SKILL.md"), content(id));
+    writeFileSync(join(dir, "docs/file"), "workspace");
+    const child = spawn(binary, [f.url], {
+      env: {
+        HOME: dir,
+        PATH: process.env.PATH,
+        REACH_ENGINE_ID: id,
+        REACH_ENGINE_TOKEN: engineTokens[id],
+        REACH_WORKSPACE_ROOTS: "docs:" + join(dir, "docs"),
+        REACH_LOCAL_SKILLS_DIR: join(dir, "local"),
+        REACH_MANAGED_SKILLS_DIR: join(dir, "managed"),
+      },
+      stdio: "ignore",
+    });
+    children.set(id, child);
+    await once(child, "spawn");
+  };
+  const wait = async (check: (data: Record<string, any>) => boolean) => {
+    for (let i = 0; i < 100; i++) {
+      if (check(await snapshot())) return;
+      await delay(45);
+    }
+    assert.fail("Expected skill report did not arrive");
+  };
+  const { writer: a, otherWriter: b } = f.clients;
+  const assign = (principalId: string, policyRevision: number, engineId: string, source: string, revision: string) =>
+    f.consoleCall("skills/assign", {
+      principalId,
+      policyRevision,
+      skill: { engineId, source, revision, name: "report" },
+      enabled: true,
+    });
+  try {
+    await f.setup();
+    const first = await publish("managed-v1");
+    for (const id of devices) await target(id, 0, first.revision);
+    assert((await snapshot()).targets.every((t: any) => !t.confirmed));
+    await Promise.all(devices.map(start));
+    await wait((data) => data.targets.every((t: any) => t.confirmed === first.revision) && data.inventory.length === 4);
+    const local = (await snapshot()).inventory.find((s: any) => s.source === "local" && s.engineId === "engine-a");
+    await assign(a.client.id, 1, "engine-a", "local", local.revision);
+    await assign(a.client.id, 2, "engine-b", "managed", first.revision);
+    await assign(b.client.id, 1, "engine-a", "managed", first.revision);
+    const managed = { source: "managed", name: "report", revision: first.revision };
+    const localKey = { ...managed, source: "local", revision: local.revision };
+    const open = async (token: string, id: string) => {
+      // A retiring binding is released on the next cleanup sweep after session close.
+      await f.waitFor(async () => {
+        const response = await f.post(token, "/session/open?engineId=" + id, {});
+        if (response.status === 409 && (await response.text()).includes("cleanup")) return false;
+        assert.equal(response.status, 200);
+        return true;
+      });
+      await f.waitFor(async () => (await f.status(token, id)).status === "ready");
+    };
+    const rpc = async (token: string, method: string, p: Record<string, unknown>, id = "engine-a") =>
+      (await (await f.rpc(token, method, p, undefined, id)).json()) as any;
+    await open(a.token, "engine-a");
+    assert.deepEqual(
+      (await rpc(a.token, "skill.list", {})).result.skills.map((s: any) => s.source),
+      ["local"],
+    );
+    assert.equal((await rpc(a.token, "skill.get", localKey)).result.content, content("engine-a"));
+    assert.equal((await rpc(a.token, "skill.get", managed)).error.code, "SKILL_NOT_FOUND");
+    assert.equal((await rpc(a.token, "fs.read", { workspace: "docs", path: "file" })).result.content, "workspace");
+    await f.post(a.token, "/session/close", {});
+    await f.waitFor(async () => (await f.status(a.token)).status === "none");
+    const remote = await f.mcp(b.token);
+    const call = async (name: string, key = {}) =>
+      JSON.parse(((await (await remote.tool(name, { deviceId: "engine-a", ...key })).json()) as any).result.content[0].text);
+    await call("list_skills");
+    await f.waitFor(async () => (await f.status(b.token)).status === "ready");
+    assert.deepEqual(
+      (await call("list_skills")).skills.map((s: any) => s.source),
+      ["managed"],
+    );
+    assert.equal((await call("read_skill_file", { ...managed, path: "references/info.md" })).content, "managed-v1");
+    assert.match(await (await remote.tool("get_skill", { ...localKey, deviceId: "engine-a" })).text(), /SKILL_NOT_FOUND/);
+    const replies: any[] = [];
+    const connector = new McpServer(
+      {
+        devices: [{ id: "b", engineId: "engine-b", gatewayUrl: f.url, controllerToken: a.token }],
+        toolMode: "static",
+        readyTimeoutMs: 4000,
+        readyPollMs: 20,
+        renewSkewMs: 60000,
+        requestTimeoutMs: 2000,
+      },
+      (m) => replies.push(m),
+    );
+    try {
+      await connector.receive({ jsonrpc: "2.0", id: 1, method: "initialize" });
+      await connector.receive({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "skill.get", arguments: { deviceId: "b", ...managed } },
+      });
+      assert.equal(JSON.parse(replies.find((r) => r.id === 2).result.content[0].text).content, content("managed-v1"));
+    } finally {
+      await connector.shutdown();
+    }
+    await target("engine-a", 1, null);
+    assert(!(await (await remote.tool("get_skill", { ...managed, deviceId: "engine-a" })).text()).includes("managed-v1"));
+    await stop("engine-a");
+    await start("engine-a");
+    await wait((data) => !data.targets.some((t: any) => t.engineId === "engine-a"));
+    assert.equal(readFileSync(join(f.directory, "engine-a/local/report/SKILL.md"), "utf8"), content("engine-a"));
+    await stop("engine-b");
+    const second = await publish("managed-v2");
+    await target("engine-b", 1, second.revision);
+    await start("engine-b");
+    await wait((data) => data.targets.some((t: any) => t.confirmed === second.revision));
+    await open(a.token, "engine-b");
+    assert.equal((await rpc(a.token, "skill.list", {}, "engine-b")).error.code, "SKILL_NOT_FOUND");
+    assert(!(await f.status(a.token, "engine-b")).methods.includes("skill.list"));
+    await assign(a.client.id, 3, "engine-b", "managed", second.revision);
+    await f.waitFor(async () => (await f.status(a.token, "engine-b")).status === "none");
+    await open(a.token, "engine-b");
+    assert.equal(
+      (await rpc(a.token, "skill.get", { ...managed, revision: second.revision }, "engine-b")).result.content,
+      content("managed-v2"),
+    );
+    await stop("engine-b");
+    await target("engine-b", 2, first.revision);
+    await start("engine-b");
+    await wait((data) => data.targets.some((t: any) => t.confirmed === first.revision));
+  } finally {
+    await Promise.all(devices.map(stop));
+    await f.close();
+  }
+});
+
+test("a legacy Engine keeps file and process calls while rejecting skill requests locally", async () => {
+  const f = await fixture();
+  try {
+    await assignDemo(f);
+    await f.post(owner, "/session/open", {});
+    await f.engine();
+    const invoke = async (method: string, params = {}) => (await f.rpc(owner, method, params)).json() as Promise<any>;
+    assert.equal((await invoke("skill.list")).error.code, "SKILLS_UNAVAILABLE");
+    assert.equal(f.forwarded.length, 0);
+    assert.equal((await invoke("fs.read", { workspace: "docs", path: "file" })).result.content, "fixture");
+    assert.equal((await invoke("process.logs", { processId: "legacy" })).result.eof, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test("failed managed updates retain the confirmed revision without taking over a live session", async () => {
+  const f = await fixture({ skills: true });
+  try {
+    await assignDemo(f);
+    const engineId = "engine-a";
+    const { token } = f.clients.reader;
+    await f.post(token, "/session/open", {});
+    await f.engine();
+    const session = (await f.status(token)).sessionId;
+    assert.ok(session);
+    const publish = async (generation: number) => {
+      const { revision } = await f.consoleCall("skills/publish", {
+        files: [{ path: "SKILL.md", content: "---\nname: demo\ndescription: Example\n---\n" + generation }],
+      });
+      await f.consoleCall("skills/target", { engineId, generation, name: "demo", revision });
+      return revision;
+    };
+    const first = await publish(0);
+    const sync = async (sequence: number, errors: string[]) => {
+      const response = await f.post(engineTokens[engineId], "/engine/skills/sync", {
+        sequence,
+        applied: 1,
+        local: true,
+        managed: true,
+        errors,
+        skills: [demoInventory[0], { source: "managed", name: "demo", revision: first, description: "Example" }],
+      });
+      assert.equal(response.status, 200);
+    };
+    await sync(1, []);
+    const second = await publish(1);
+    await sync(2, ["INSTALL_FAILED"]);
+    const snapshot = await f.consoleCall("skills");
+    assert.deepEqual(snapshot.targets, [{ engineId, name: "demo", revision: second, confirmed: first }]);
+    assert.deepEqual(snapshot.reports[0].errors, ["INSTALL_FAILED"]);
+    assert.equal((await f.status(token)).sessionId, session);
+    assert.equal(((await (await f.rpc(token, "skill.get", demoKey)).json()) as any).result.content, "private body");
+  } finally {
+    await f.close();
+  }
+});
+
+test("skill requests during session startup use the existing REST 409 response", async () => {
+  const f = await fixture({ skills: true });
+  try {
+    await assignDemo(f);
+    const { token } = f.clients.reader;
+    await f.post(token, "/session/open", {});
+    const file = await f.rpc(token, "fs.read", { workspace: "docs", path: "file" });
+    const skill = await f.rpc(token, "skill.list", {});
+    assert.equal(skill.status, 409);
+    assert.deepEqual(await skill.json(), await file.json());
+    assert.equal(f.forwarded.length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("cached HTTP skill calls audit scoped denials without waking an Engine", async () => {
+  const f = await fixture({ skills: true });
+  try {
+    await assignDemo(f);
+    const { token, client } = f.clients.reader;
+    const remote = await f.mcp(token);
+    const deviceId = "engine-a";
+    const tools = async () => (await remote.request("tools/list")).text();
+    assert.match(await tools(), /list_skills/);
+    assert.equal((await remote.tool("list_skills", { deviceId: "engine-b" })).status, 404);
+    const update = await f.post(engineTokens[deviceId], "/engine/skills/sync", {
+      sequence: 1,
+      managed: true,
+      local: true,
+      errors: [],
+      applied: 0,
+      skills: [{ ...demoInventory[0], revision: "b".repeat(64) }],
+    });
+    assert.equal(update.status, 200);
+    assert.doesNotMatch(await tools(), /list_skills/);
+    assert.match(await (await remote.tool("list_skills", { deviceId })).text(), /SKILL_NOT_FOUND/);
+    await f.consoleCall("skills/assign", {
+      principalId: client.id,
+      policyRevision: 2,
+      skill: { ...demoKey, engineId: deviceId },
+      enabled: false,
+    });
+    const retry = await f.mcp(token);
+    assert.equal((await retry.tool("get_skill", { ...demoKey, deviceId: "missing" })).status, 404);
+    for (const name of ["list_skills", "get_skill", "read_skill_file"]) {
+      const args =
+        name === "list_skills"
+          ? { deviceId }
+          : { deviceId, ...demoKey, ...(name === "read_skill_file" ? { path: "references/private.txt" } : {}) };
+      assert.match(await (await retry.tool(name, args)).text(), /SKILL_NOT_FOUND/);
+    }
+    assert.equal((await f.status(token)).status, "none");
+    const denied = f.events.replay(0).filter((e) => e.type === "rpc.denied" && e.methodClass === "skill");
+    assert.deepEqual(
+      denied.map((e) => e.method),
+      ["skill.list", "skill.list", "skill.get", "skill.read_file"],
+    );
+    assert(
+      denied.every((e) => e.engineId === deviceId && e.stage === "policy" && e.caller?.principalId === client.id && !e.path),
+    );
+    assert(!JSON.stringify(denied).includes("private.txt"));
+  } finally {
     await f.close();
   }
 });

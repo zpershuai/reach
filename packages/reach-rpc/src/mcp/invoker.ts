@@ -5,6 +5,9 @@ export class GrantAwareInvoker {
   constructor(private readonly release: () => Promise<unknown>, private readonly owns: (gateway: GatewayClient) => boolean) {}
   /** Common grant acquisition and RPC dispatch for both MCP transports. */
   public async call(gateway: GatewayClient, method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (method.startsWith("skill.") && !(await gateway.status()).methods?.includes(method)) {
+      return toolError("SKILLS_UNAVAILABLE: Skill method unavailable on this device.");
+    }
     if (method.startsWith("process.")) {
       const status = await gateway.status();
       if (!status.methods?.includes(method)) return toolError("PROCESS_UNSUPPORTED: Engine does not advertise this process method");

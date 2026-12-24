@@ -46,6 +46,8 @@ flowchart LR
 
 MCP 工具：`list_devices`、`device_status`、`list_workspaces`、`fs_read`、`fs_list`、`fs_stat`、`fs_glob`、`fs_grep`、`fs_write`、`fs_edit`、`session_close`、`get_versions`。按工作区启用脚本执行后，还有 `process_run`、`process_status`、`process_logs`、`process_stop`、`process_list`。
 
+可选的[设备技能](docs/deploy/mcp_cn.md)通过 `list_skills`、`get_skill` 和 `read_skill_file` 提供本地和 Gateway 托管的说明，按设备与客户端授权。
+
 ## 支持平台与前置条件
 
 | 组件 | 预构建 Release 资产 | 源码构建 |

@@ -1,3 +1,4 @@
+import { DeviceSkills } from "./Skills";
 import { useT } from "./i18n";
 import { useNow } from "./clock";
 import { memo, useCallback, useState, type FormEvent } from "react";
@@ -172,7 +173,7 @@ export const DeviceDrawer = memo(function DeviceDrawer({
       </section>
       <section>
         <h4>{t("devices.skills")}</h4>
-        <div className="reserved">{t("devices.skillsNote")}</div>
+        <DeviceSkills engineId={engine.id} sensitive={sensitive} />
       </section>
       <section>
         <h4>{t("devices.recent")}</h4>

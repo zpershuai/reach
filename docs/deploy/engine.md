@@ -183,3 +183,19 @@ Console administrators may set/clear type/model overrides. They take display pre
 ## macOS installer recovery verification scope
 
 The installer validates/stages in a private temporary directory, stops the old service, atomically replaces each file and starts. Failures restore files, runtime pointer and supervisor state. First-install failures remove new targets while preserving workspaces; recovery failures retain private backups for manual action and do not count as successful upgrades. Isolated macOS supervisor fixtures cover staging, activation, start/health, preservation of old configuration and initial-failure cleanup. They do not certify real LaunchAgent/procd devices. See [Operations](operations.md) for platform acceptance/recovery.
+
+## Device skills
+
+Both sources default to off. Set `REACH_LOCAL_SKILLS_DIR` to an existing absolute, canonical directory outside every workspace. For example, create `report/SKILL.md` there with the following text.
+
+```markdown
+---
+name: report
+description: Summarize an authorized report
+---
+Read references/guide.md before summarizing.
+```
+
+Add `report/references/guide.md` as plain text. Restart the Engine after changing directory settings. Local files refresh automatically. The Gateway receives only summaries in inventory reports. Remove the setting and restart to disable this source. Use up to 32 skills per source, 16 UTF-8 files and 32 KiB per skill. Names use lowercase ASCII letters, digits and internal hyphens (64 bytes maximum). Use simple single-line metadata, descriptions up to 256 bytes, and portable ASCII reference paths of at most 256 bytes and eight segments. Scripts and assets are excluded. Use dedicated OS accounts for untrusted processes because workspace execution has Engine account privileges.
+
+For managed skills create a private, empty directory separate from local skills and workspaces. Set `REACH_MANAGED_SKILLS_DIR` to its canonical absolute path and restart. The Engine polls with its registered token independently of active sessions. A verified download replaces one managed JSON file atomically. Choose a previous release to roll back. Request removal and wait for confirmation before retiring the device. Never point either setting at a shared or untrusted directory.

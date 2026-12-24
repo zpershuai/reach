@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ActivityLog, csvCell } from "./activity.js";
-import { AuditWriter } from "./audit.js";
+import { AuditWriter, auditInvocation } from "./audit.js";
 import { GatewayEvents } from "./events.js";
 import { ConsoleStore } from "./store.js";
 
@@ -107,5 +107,46 @@ test("activity filters, pagination, streamed exports and daily retention share t
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     activity.close(); writer.close(); store.close(); rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("skill filter and both exports exclude reference paths and private content", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "reach-skill-filter-"));
+  const store = new ConsoleStore(directory);
+  const events = new GatewayEvents();
+  const writer = new AuditWriter(store, events);
+  const activity = new ActivityLog(store, () => 30);
+  const fields = auditInvocation("tool.call", {
+    name: "skill.read_file",
+    arguments: { path: "references/private.md", content: "body-marker" },
+  });
+  events.emit("rpc.finished", { ...fields, outcome: "ok" });
+  events.emit("rpc.denied", { ...fields, stage: "policy", outcome: "denied" });
+  events.emit("rpc.finished", { method: "fs.read", methodClass: "read", outcome: "ok" });
+  writer.flush();
+  const server = createServer((req, res) => {
+    void activity
+      .export(res, req.url === "/csv" ? "csv" : "jsonl", { methodClass: "skill" }, events, "admin")
+      .catch(() => res.destroy());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const page = activity.query({ methodClass: "skill", limit: 50 });
+    assert.equal(page.rows.length, 2);
+    for (const format of ["csv", "jsonl"]) {
+      const text = await (await fetch(`http://127.0.0.1:${address.port}/${format}`)).text();
+      assert.match(text, /skill.read_file/);
+      assert.match(text, /denied/);
+      assert.doesNotMatch(text, /fs\.read|private\.md|body-marker/);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    activity.close();
+    writer.close();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });

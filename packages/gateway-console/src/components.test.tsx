@@ -177,7 +177,7 @@ it("glyph tint follows heartbeat freshness and preserves open-session readiness"
   expect(screen.getByRole("img")).toHaveAccessibleName("mac-mini, offline");
 });
 
-it("Overview includes health warnings, versions and KPIs; Skills stays reserved", () => {
+it("Overview includes health warnings, versions and KPIs; Skills supports publishing", () => {
   vi.mocked(api).mockResolvedValue({ clients: [] });
   const data = snapshot();
   data.gateway.warnings = ["Audit storage failure: /tmp/reach-data"];
@@ -186,9 +186,10 @@ it("Overview includes health warnings, versions and KPIs; Skills stays reserved"
   expect(screen.getByText("Clients")).toBeInTheDocument();
   expect(screen.getByText("Gateway auto-update")).toBeInTheDocument();
   view.unmount();
-  render(<SkillsView />);
-  expect(screen.getByText("Planned")).toBeInTheDocument();
-  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  vi.mocked(api).mockResolvedValue({});
+  render(<SkillsView sensitive={sensitive} />);
+  expect(screen.getByRole("button", { name: "Create or import" })).toBeInTheDocument();
+  expect(screen.queryByText("Planned")).not.toBeInTheDocument();
 });
 
 it("Clients disconnect through the label route after an explicit action", async () => {
@@ -424,4 +425,139 @@ it("shows device card owner, latest method and workspace count and groups Settin
   render(<SettingsView snapshot={data} sensitive={sensitive} />);
   for (const name of ["Activity retention", "Appearance", "Topology"])
     expect(screen.getByRole("heading", { name })).toBeVisible();
+});
+
+it("skill editor previews inert text and publishes through sensitive actions", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api).mockResolvedValue({});
+  const protect = vi.fn(sensitive);
+  render(<SkillsView sensitive={protect} />);
+  await user.click(screen.getByRole("button", { name: "Create or import" }));
+  const input = screen.getByRole("textbox");
+  await user.type(input, "<img src=x>");
+  await user.click(screen.getByRole("button", { name: "Preview text" }));
+  expect(screen.getByText(/<img src=x>/)).toBeVisible();
+  expect(screen.queryByRole("img")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Publish revision" }));
+  expect(protect).toHaveBeenCalledOnce();
+  expect(api).toHaveBeenCalledWith("skills/publish", {
+    files: [{ path: "SKILL.md", content: expect.stringContaining("<img src=x>") }],
+  });
+});
+
+it("shows managed pending state without an uninstall action on a local skill", async () => {
+  vi.mocked(api).mockResolvedValue({
+    inventory: [{ engineId: "engine-a", source: "local", name: "report", revision: "a" }],
+    targets: [{ engineId: "engine-a", name: "managed-report", revision: "b", confirmed: null }],
+  });
+  const { DeviceSkills } = await import("./Skills");
+  render(<DeviceSkills engineId="engine-a" sensitive={sensitive} />);
+  expect(await screen.findByText(/Pending installation/)).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "Uninstall" })).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "Uninstall" }));
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(api).not.toHaveBeenCalledWith("skills/target", expect.anything());
+});
+
+it("requires an explicit grant for the new revision and keeps viewers read only", async () => {
+  const { ClientSkills } = await import("./Skills");
+  const { SessionProvider } = await import("./session");
+  const client = {
+    id: "client",
+    name: "reader",
+    kind: "delegated" as const,
+    approvedAt: 1,
+    lastUsedAt: null,
+    revokedAt: null,
+    expiresAt: null,
+    policyRevision: 4,
+    legacyGlobal: false,
+    reviewRequired: false,
+    permissions: [{ engineId: "a", workspace: "docs", read: true, write: false, execute: false }],
+  };
+  const item = { engineId: "a", source: "local", name: "report", revision: "b" };
+  vi.mocked(api).mockResolvedValue({ inventory: [item], assignments: [{ ...item, principalId: client.id, revision: "a" }] });
+  const props = { client, sensitive, reload: vi.fn(async () => {}) };
+  const view = render(<ClientSkills {...props} />);
+  expect(await screen.findByText(/^Revision unavailable/)).toBeVisible();
+  vi.mocked(api).mockRejectedValueOnce(new ApiError("Unavailable", 409, "SKILL_UNAVAILABLE"));
+  await userEvent.click(screen.getByRole("button", { name: "Grant this revision" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Check the client permissions");
+  expect(api).toHaveBeenCalledWith("skills/assign", { principalId: "client", policyRevision: 4, skill: item, enabled: true });
+  view.unmount();
+  render(
+    <SessionProvider value={{ id: 2, username: "viewer", role: "user", totpEnabled: false }}>
+      <ClientSkills {...props} />
+      <SkillsView sensitive={sensitive} />
+    </SessionProvider>,
+  );
+  expect(await screen.findByText(/^Revision unavailable/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Grant this revision" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create or import" })).toBeNull();
+});
+
+it("keeps a rejected draft editable and shows the validation error inside the dialog", async () => {
+  vi.mocked(api).mockResolvedValueOnce({}).mockRejectedValueOnce(new ApiError("Rejected", 400, "INVALID_SKILL_PACKAGE"));
+  render(<SkillsView sensitive={sensitive} />);
+  await userEvent.click(screen.getByRole("button", { name: "Create or import" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.type(dialog.getByRole("textbox"), "draft");
+  await userEvent.click(dialog.getByRole("button", { name: "Publish revision" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Check SKILL.md metadata");
+  expect((dialog.getByRole("textbox") as HTMLTextAreaElement).value).toContain("draft");
+});
+
+it("unlocks publication after editing the draft following a rejected import", async () => {
+  vi.mocked(api).mockResolvedValue({});
+  const user = userEvent.setup();
+  render(<SkillsView sensitive={sensitive} />);
+  await user.click(screen.getByRole("button", { name: "Create or import" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const button = dialog.getByRole("button", { name: "Publish revision" });
+  const rejectImport = async () => {
+    await user.upload(dialog.getByLabelText(/Select SKILL.md/), new File(["x".repeat(32769)], "SKILL.md"));
+    expect(await dialog.findByRole("alert")).toBeVisible();
+    expect(button).toBeDisabled();
+  };
+  await rejectImport();
+  await user.type(dialog.getByRole("textbox"), "updated");
+  expect(button).toBeEnabled();
+  await rejectImport();
+  await user.click(dialog.getByRole("button", { name: "Add reference" }));
+  expect(button).toBeEnabled();
+  await rejectImport();
+  await user.type(dialog.getByLabelText("Reference path"), "x");
+  expect(button).toBeEnabled();
+  await rejectImport();
+  await user.click(dialog.getByRole("button", { name: "Remove from draft" }));
+  expect(button).toBeEnabled();
+});
+
+it("displays target conflicts inside device skills and preserves reauthentication", async () => {
+  const { DeviceSkills } = await import("./Skills");
+  const caught = vi.fn();
+  const release = { name: "report", revision: "a".repeat(64) };
+  vi.mocked(api)
+    .mockResolvedValueOnce({ releases: [release] })
+    .mockRejectedValueOnce(new ApiError("Conflict", 409, "SKILL_CONFLICT"))
+    .mockRejectedValueOnce(new ApiError("Reauthenticate", 403, "REAUTH_REQUIRED"));
+  render(
+    <DeviceSkills
+      engineId="engine-a"
+      sensitive={async (op) => {
+        try {
+          await op();
+        } catch (e) {
+          caught(e);
+        }
+      }}
+    />,
+  );
+  await userEvent.selectOptions(await screen.findByRole("combobox"), release.revision);
+  const install = screen.getByRole("button", { name: "Install selected revision" });
+  await userEvent.click(install);
+  expect(caught).not.toHaveBeenCalled();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Refresh before retrying");
+  await userEvent.click(install);
+  expect(caught).toHaveBeenCalledWith(expect.objectContaining({ code: "REAUTH_REQUIRED" }));
 });

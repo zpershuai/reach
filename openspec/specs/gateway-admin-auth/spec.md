@@ -29,7 +29,7 @@ The Gateway SHALL store console accounts in its database, each with a unique use
 - **THEN** the Gateway returns 400 `PASSWORD_LENGTH` and stores nothing
 
 ### Requirement: One-time administrator setup
-While no user account exists, the Gateway SHALL require a setup token from `REACH_ADMIN_SETUP_TOKEN` or a generated private file under its data directory. Generated files MUST use mode 0600, reject symlinks and unsafe permissions, remain valid across restart until setup, and be removed after setup. Tokens MUST NOT enter logs. Setup MUST create the first account with role `admin` from a username and a password of at least 12 characters. It MUST then invalidate the token and refuse setup once any account exists. Setup MUST NOT require TOTP enrolment.
+The Gateway MUST refuse setup if any account exists. Otherwise it MUST require a token from `REACH_ADMIN_SETUP_TOKEN` or a generated 0600 file in the data directory. Reject symlinks and unsafe permissions. Keep the file valid across restarts until setup. Tokens MUST NOT be logged. Setup MUST create the first `admin` with a username and a password of at least 12 characters, without requiring TOTP enrolment. Then invalidate the token and delete any generated file.
 
 #### Scenario: Setup with the private file token
 - **WHEN** no account exists and the owner submits the private setup token, a valid username and a 12+ character password

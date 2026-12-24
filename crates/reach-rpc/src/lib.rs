@@ -1,3 +1,4 @@
+pub mod skills;
 pub mod workspace_config;
 mod workspace_watcher;
 use serde::{Deserialize, Serialize};

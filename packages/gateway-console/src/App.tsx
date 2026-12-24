@@ -208,7 +208,6 @@ export function App() {
   const counts: Record<string, string | undefined> = {
     clients: snapshot ? formatNumber(snapshot.clients.length, lang) : undefined,
     devices: snapshot ? formatNumber(snapshot.engines.length, lang) : undefined,
-    skills: t("nav.planned"),
   };
   const warnings = snapshot?.gateway.warnings.length ?? 0;
   return (
@@ -368,7 +367,7 @@ export function App() {
             {section === "settings" && (
               <SettingsView snapshot={snapshot} sensitive={sensitive} />
             )}
-            {section === "skills" && <SkillsView />}
+            {section === "skills" && <SkillsView sensitive={sensitive} />}
             {section === "users" && isAdmin && <UsersView sensitive={sensitive} />}
             {!visibleNavigation.some((item) => item[0] === section) && (
               <section className="panel empty">

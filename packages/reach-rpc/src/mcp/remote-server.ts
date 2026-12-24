@@ -7,7 +7,9 @@ import { deviceTools, staticDeviceScopedTools } from "./tools.js";
 import { MCP_VERSION } from "./version.js";
 import type { CallerContext } from "../console-api/events.js";
 
+const skillNames = new Map([["skill.list", "list_skills"], ["skill.get", "get_skill"], ["skill.read_file", "read_skill_file"]]);
 const METHODS: Record<string, string> = {
+  ...Object.fromEntries([...skillNames].map(([method, name]) => [name, method])),
   process_run: "process.run", process_status: "process.status", process_logs: "process.logs", process_stop: "process.stop", process_list: "process.list",
   fs_read: "fs.read", fs_write: "fs.write", fs_edit: "fs.edit", fs_list: "fs.list",
   fs_glob: "fs.glob", fs_stat: "fs.stat", fs_grep: "fs.grep",
@@ -65,7 +67,7 @@ export class RemoteMcpServer {
   }
 
   private listTools(): readonly Record<string, unknown>[] {
-    const tools: Record<string, unknown>[] = [...deviceTools(), ...staticDeviceScopedTools()].map((tool) => ({ ...tool, name: (tool.name as string).replaceAll(".", "_") }));
+    const tools: Record<string, unknown>[] = [...deviceTools(), ...staticDeviceScopedTools()].map((tool) => ({ ...tool, name: skillNames.get(String(tool.name)) ?? (tool.name as string).replaceAll(".", "_") }));
     for (const tool of tools) {
       if (tool.name === "list_devices") tool.description = "List this Gateway's registered Reach Engine devices, last heartbeat times, and reported versions. A last reported version does not prove the device is online.";
       if (tool.name === "pick_device") tool.description = "Connect to a Reach Engine without waiting for it to wake up. When connecting, wait retryAfterMs and poll device_status. ENGINE_BUSY means another controller owns it.";
@@ -101,6 +103,10 @@ export class RemoteMcpServer {
     if (typeof deviceId !== "string" || !deviceId) return toolError("INVALID_PARAMS: A non-empty deviceId is required.");
     const api = this.engines.get(deviceId);
     if (!api) return toolError(`INVALID_PARAMS: Unknown device: ${deviceId}`);
+    if (method?.startsWith("skill.")) {
+      const allowed = api.authorizeSkill?.(method, parameters, this.caller) ?? this.canMethod?.(method);
+      if (allowed === false) return toolError("SKILL_NOT_FOUND");
+    }
     if (this.clients.has(deviceId) && !this.clients.get(deviceId)!.usesApi(api)) this.clients.delete(deviceId);
     if (call.name === "get_versions") return toolText({ deviceId, mcpVersion: MCP_VERSION, gatewayVersion: api.status().gatewayVersion ?? null, engineVersion: api.status().engineVersion ?? null });
     if (call.name === "device_status") {
@@ -135,7 +141,8 @@ export class RemoteMcpServer {
       if (result.isError) {
         const content = result.content as Array<{ text: string }>;
         const code = content[0].text;
-        if (Object.hasOwn(EXPLANATIONS, code)) content[0].text = `${code}: ${EXPLANATIONS[code]}`;
+        if (method?.startsWith("skill.") && code === "REVISION_CONFLICT") content[0].text = "REVISION_CONFLICT: List skills again on this device.";
+        else if (Object.hasOwn(EXPLANATIONS, code)) content[0].text = `${code}: ${EXPLANATIONS[code]}`;
       }
       return result;
     } catch (cause) {

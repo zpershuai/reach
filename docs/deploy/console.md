@@ -107,7 +107,7 @@ Environment/`engines.json` devices are seeds. Their display names/types can chan
 
 See [Engine](engine.md) for reported hardware/type overrides. Device details show workspaces and execution configuration from `session.ready`. Old Engines display not reported rather than guessing permissions from the method list.
 
-Activity stores metadata only, never file contents, search patterns, process arguments or output. Filter by time, device, client, method class and result, or select Hide unauthenticated requests to exclude authentication failures before pagination. This filter is kept in the URL (`excludeAuthFailed=1`) and also applies to CSV/JSONL exports, with exports themselves audited. Settings retains 1–365 days, default 30, cleaning daily. Skills is reserved.
+Activity stores metadata only, never file contents, search patterns, process arguments or output. Filter by time, device, client, method class and result, or select Hide unauthenticated requests to exclude authentication failures before pagination. This filter is kept in the URL (`excludeAuthFailed=1`) and also applies to CSV/JSONL exports, with exports themselves audited. Settings retains 1–365 days, default 30, cleaning daily.
 
 ## Backup, recovery and rollback
 
@@ -136,3 +136,7 @@ Release helpers preserve `data/`, env, registry and Compose without automaticall
 The first start of a Gateway with console accounts migrates the single owner administrator to the account `admin` with role `admin`, keeping its password, authenticator and unused recovery codes. Open sessions are signed out once. Sign in with username `admin`, the existing password and an authenticator code. Back up the data directory before upgrading: older Gateways cannot open the migrated database, so rolling back means restoring that backup and losing changes made since.
 
 See [Client permissions: upgrades and rollback](client-access.md) for separate policy and legacy-migration recovery requirements.
+
+## Skills
+
+Create or import a SKILL.md file and optional references under Skills. Check the plain text preview and publish a revision. Existing releases remain immutable. In Devices, open a device, choose the revision and install it. The last report, desired revision and last active copy show whether an update is pending, confirmed or failed. Select an earlier revision for rollback. Local copies can only be changed on-device. In Clients, open Skills for an access identity and grant the exact revision. Refresh stale data before retrying a conflicting update. Use the Skill filter in Activity to inspect outcomes or export metadata. Viewers see summaries only.

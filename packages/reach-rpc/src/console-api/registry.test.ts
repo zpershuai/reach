@@ -1,3 +1,4 @@
+import { SkillStore } from "./skills.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -226,4 +227,193 @@ test("environment and file seeds authenticate with and without console storage",
     }
     assert.equal(tokenDigest("a").length, 64);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("desired skills persist, updates require current confirmation and removal isolates registrations", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reach-skills-"));
+  let store = new ConsoleStore(dir);
+  try {
+    let registry = new EngineRegistry(inertRuntime, store, true);
+    registry.add("engine-a", "A");
+    registry.seed("engine-b", "b".repeat(48));
+    let skills = new SkillStore(store);
+    const pkg = (s: string) => ({ files: [{ path: "SKILL.md", content: "---\nname: report\ndescription: example\n---\n" + s }] });
+    const a = skills.publish(pkg("A")),
+      b = skills.publish(pkg("B"));
+    assert.throws(() => skills.publish(pkg("x".repeat(33000))));
+    assert.throws(() => skills.publish({ files: [] }));
+    const id = "engine-a";
+    const set = (generation: number, revision: string | null) =>
+      skills.select({ engineId: id, name: "report", generation, revision });
+    set(0, a.revision);
+    assert.throws(() => set(0, b.revision));
+    assert.throws(() => skills.remove({ name: "report", revision: a.revision }));
+    registry.rotate(id);
+    store.close();
+    store = new ConsoleStore(dir);
+    registry = new EngineRegistry(inertRuntime, store, true);
+    skills = new SkillStore(store);
+    assert.equal(skills.snapshot().targets[0].revision, a.revision);
+    const report = (sequence: number, applied: number, list: (typeof a)[]) => ({
+      sequence,
+      applied,
+      local: false,
+      managed: true,
+      skills: list.map((s) => ({ ...s, source: "managed" })),
+      errors: [],
+    });
+    const active = { ...a, source: "managed" as const };
+    assert(!skills.confirmed(id, active));
+    skills.sync(id, report(0, 0, []));
+    skills.sync("engine-b", report(0, 0, []));
+    const req = { generation: 1, name: "report", revision: a.revision };
+    assert.throws(() => skills.fetch("engine-b", req));
+    assert.deepEqual(skills.fetch(id, req), pkg("A"));
+    skills.sync(id, report(1, 1, [a]));
+    assert(skills.confirmed(id, active));
+    set(1, b.revision);
+    skills.sync(id, { ...report(2, 1, [a]), errors: ["INSTALL_FAILED"] });
+    assert(skills.confirmed(id, active));
+    skills.sync(id, report(3, 2, [b]));
+    assert(!skills.confirmed(id, active));
+    set(2, a.revision);
+    skills.sync(id, report(4, 3, [a]));
+    assert(skills.confirmed(id, active));
+    set(3, null);
+    assert(!skills.confirmed(id, active));
+    skills.sync(id, report(5, 3, [a]));
+    assert(!skills.confirmed(id, active));
+    skills.sync(id, report(6, 4, []));
+    skills.remove({ name: "report", revision: a.revision });
+    registry.remove(id);
+    registry.add(id, "new");
+    registry.retainSeeds(new Set());
+    assert.equal(skills.snapshot().reports.length, 0);
+    assert.equal(skills.snapshot().targets.length, 0);
+    for (let i = 0; i < 511; i++) skills.publish(pkg(String(i)));
+    assert.throws(() => skills.publish(pkg("overflow")), { code: "SKILL_QUOTA" });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local-only removal releases the target and re-enabled management cleans only the withdrawn copy", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reach-skills-removal-"));
+  let store = new ConsoleStore(dir);
+  try {
+    const engineId = "engine-a";
+    new EngineRegistry(inertRuntime, store, true).add(engineId, "A");
+    let skills = new SkillStore(store);
+    const a = skills.publish({ files: [{ path: "SKILL.md", content: "---\nname: report\ndescription: example\n---\n" }] });
+    let sequence = 0;
+    const sync = (managed: boolean, applied: number, list: string[] = [], errors: string[] = []) =>
+      skills.sync(engineId, {
+        sequence: sequence++,
+        managed,
+        local: true,
+        errors,
+        applied,
+        skills: [{ ...a, source: "local" }, ...list.map((name) => ({ ...a, name, source: "managed" }))],
+      }).body.targets;
+    const set = (generation: number, revision: string | null) => skills.select({ engineId, generation, name: a.name, revision });
+    set(0, a.revision);
+    sync(false, 0, [], ["MANAGED_DISABLED"]);
+    set(1, null);
+    sync(false, 0);
+    assert.equal(skills.snapshot().targets.length, 1, "stale report cannot confirm removal");
+    sync(false, 2);
+    assert.equal(skills.snapshot().targets.length, 0);
+    assert.deepEqual(sync(true, 2), []);
+    set(2, a.revision);
+    sync(true, 3, ["report"]);
+    sync(false, 3);
+    set(3, null);
+    sync(false, 4);
+    assert.equal(skills.snapshot().targets.length, 0);
+    store.close();
+    store = new ConsoleStore(dir);
+    skills = new SkillStore(store);
+    const removal = sync(true, 4, ["report", "unrelated"]);
+    assert.deepEqual(JSON.parse(JSON.stringify(removal)), [{ name: "report", revision: null }]);
+    assert.deepEqual(sync(true, 4, ["unrelated"]), []);
+    assert.deepEqual(sync(true, 4, ["report"]), [], "cleanup is not repeated after acknowledgement");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("skill publication uses the exact encoded package response limit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reach-skills-size-"));
+  const store = new ConsoleStore(dir);
+  try {
+    const skills = new SkillStore(store);
+    const content = "---\nname: report\ndescription: demo\n---\n";
+    const file = { path: "SKILL.md", content };
+    const body = { files: [file] };
+    const remaining = 65536 - Buffer.byteLength(JSON.stringify(body));
+    file.content += "\u0001".repeat(Math.floor(remaining / 6)) + "x".repeat(remaining % 6);
+    assert.equal(Buffer.byteLength(JSON.stringify(body)), 65536);
+    const { name, revision } = skills.publish(body);
+    assert.deepEqual(skills.body({ name, revision }), body);
+    file.content += "x";
+    assert.throws(() => skills.publish(body), { code: "BODY_TOO_LARGE" });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schema 6 pending withdrawals survive migration, free all slots and yield to reselection", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reach-skills-v6-"));
+  let store = new ConsoleStore(dir);
+  try {
+    const engineId = "engine-a";
+    const registry = new EngineRegistry(inertRuntime, store, true);
+    registry.add(engineId, "A");
+    const original = new SkillStore(store);
+    const packages = Array.from({ length: 33 }, (_, i) =>
+      original.publish({
+        files: [{ path: "SKILL.md", content: "---\nname: demo-" + i + "\ndescription: Example\n---\n" }],
+      }),
+    );
+    const target = (db: SkillStore, index: number, generation: number) =>
+      db.select({ engineId, name: packages[index].name, revision: packages[index].revision, generation });
+    target(original, 0, 0);
+    original.select({ engineId, name: "demo-0", revision: null, generation: 1 });
+    store.db.exec("DROP TABLE skill_managed_copies; PRAGMA user_version=6;");
+    store.close();
+    store = new ConsoleStore(dir);
+    const skills = new SkillStore(store);
+    const sync = (sequence: number, managed: boolean, applied: number, present: boolean) =>
+      skills.sync(engineId, {
+        sequence,
+        local: true,
+        managed,
+        applied,
+        errors: [],
+        skills: present ? [{ ...packages[0], source: "managed" }] : [],
+      }).body.targets!;
+    sync(0, false, 2, false);
+    for (let i = 1; i <= 32; i++) target(skills, i, i + 1);
+    const first = sync(1, true, 2, true);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].name, "demo-0");
+    assert.equal(first[0].revision, null);
+    assert.equal(sync(2, true, 34, false).length, 32);
+    skills.fetch(engineId, { name: "demo-1", generation: 34, revision: packages[1].revision });
+    skills.select({ engineId, name: "demo-1", revision: null, generation: 34 });
+    const mixed = sync(3, false, 34, false);
+    assert.equal(mixed.length, 1);
+    assert.equal(mixed[0].revision, null);
+    assert.equal(sync(4, false, 35, false).length, 31);
+    target(skills, 1, 35);
+    const reenabled = sync(5, true, 35, false);
+    assert.equal(reenabled.length, 32);
+    assert(reenabled.every((t) => t.revision !== null));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

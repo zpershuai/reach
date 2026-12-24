@@ -11,7 +11,7 @@ export interface ActivityFilters {
   to?: number;
   engineId?: string;
   clientLabel?: string;
-  methodClass?: "read" | "write" | "exec" | "control";
+  methodClass?: "read" | "write" | "exec" | "control" | "skill";
   outcome?: "ok" | "error" | "denied" | "not_ok";
   cursor?: string;
   limit?: number;

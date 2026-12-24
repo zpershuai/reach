@@ -1,3 +1,4 @@
+import { ClientSkills } from "./Skills";
 import { useT, i18n } from "./i18n";
 import { useEffect, useId, useState } from "react";
 import { useNow } from "./clock";
@@ -89,6 +90,8 @@ export function AccessClients({
   const suggestionsId = useId();
   const [clients, setClients] = useState<AccessClient[]>([]);
   const [error, setError] = useState<unknown>();
+  const [skillId, setSkillId] = useState("");
+  const selectedClient = clients.find(c => c.id === skillId);
   const [edit, setEdit] = useState<Edit>();
   const [name, setName] = useState("");
   const [expiresAt, setExpiresAt] = useState(expiryDefault);
@@ -245,6 +248,7 @@ export function AccessClients({
                 </td>
                 <td>{credentialStatus(client)}</td>
                 <td>
+                  {client.revokedAt === null && <button className="btn small" onClick={() => setSkillId(client.id)}>{t("skills.title")}</button>}
                   {isAdmin && client.revokedAt === null && (
                     <>
                       <button
@@ -286,6 +290,11 @@ export function AccessClients({
           <div className="empty">{t("clients.empty")}</div>
         )}
       </div>
+      {selectedClient && (
+        <Modal title={selectedClient.name + " · " + t("skills.title")} onClose={() => setSkillId("")}>
+          <ClientSkills client={selectedClient} sensitive={sensitive} reload={load} />
+        </Modal>
+      )}
       {edit && (
         <Modal
           title={

@@ -533,22 +533,4 @@ export function SettingsView({
   );
 }
 
-export function SkillsView() {
-  const { t } = useT();
-  return (
-    <section className="panel skills-reserved">
-      <div className="panel-head">
-        <h2>{t("skills.title")}</h2>
-        <span className="pill">{t("skills.planned")}</span>
-      </div>
-      <div className="panel-body">
-        <p>{t("skills.intro")}</p>
-        <ul>
-          <li>{t("skills.catalogue")}</li>
-          <li>{t("skills.devices")}</li>
-          <li>{t("skills.mcp")}</li>
-        </ul>
-      </div>
-    </section>
-  );
-}
+export { SkillsView } from "./Skills";

@@ -1,3 +1,4 @@
+import { SkillError } from "./skills.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { GATEWAY_VERSION } from "../version.js";
@@ -23,7 +24,7 @@ const enginePatch = z.object({ displayName: name.optional(), deviceOverride: ove
 const settingsPatch = z.object({ retentionDays: z.number().int().min(1).max(365).optional(), theme: z.enum(["light", "dark", "system"]).optional(), heartbeatDisplay: z.boolean().optional() }).strict();
 const activityQuery = z.object({
   from: z.coerce.number().int().optional(), to: z.coerce.number().int().optional(), engineId: z.string().optional(), clientLabel: z.string().optional(),
-  methodClass: z.enum(["read", "write", "exec", "control"]).optional(), outcome: z.enum(["ok", "error", "denied", "not_ok"]).optional(),
+  methodClass: z.enum(["read", "write", "exec", "control", "skill"]).optional(), outcome: z.enum(["ok", "error", "denied", "not_ok"]).optional(),
   cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(200).optional(),
   excludeAuthFailed: z.enum(["1", "true"]).optional(),
 });
@@ -120,10 +121,10 @@ export class ConsoleServer {
       const mutation = !["GET", "HEAD"].includes(request.method ?? "");
       const recent = request.method === "DELETE" && path.startsWith("engines/")
         || request.method === "POST" && (path === "engines" || /^engines\/[^/]+\/rotate$/.test(path) || /^clients\/[^/]+\/disconnect$/.test(path)) || request.method === "DELETE" && path.startsWith("oauth/")
-        || mutation && (path === "access-clients" || path.startsWith("access-clients/"))
+        || mutation && (path.startsWith("skills/") || path === "access-clients" || path.startsWith("access-clients/"))
         || accountRouteNeedsRecent(path, request.method ?? "");
       // Deny by default: every mutation, and user management even when reading, needs the admin role.
-      const adminOnly = mutation && !isSelfServiceRoute(path) || path === "users" || path.startsWith("users/");
+      const adminOnly = mutation && !isSelfServiceRoute(path) || path === "skills/body" || path === "users" || path.startsWith("users/");
       const authorize = () => this.auth.require(request, mutation, recent, adminOnly ? "admin" : "any");
       const session = authorize();
       const actor: SessionUser = session.user;
@@ -136,6 +137,26 @@ export class ConsoleServer {
       };
       if (await this.accounts.handle(path, request, response, session, authorize)) return;
       const method = request.method;
+      if (path === "skills" || path.startsWith("skills/")) {
+        authorize();
+        const skills = this.access.skills;
+        if (method === "GET" && path === "skills") { sendJson(response, 200, skills.snapshot()); return; }
+        if (method === "GET" && path === "skills/body") { sendJson(response, 200, skills.body(Object.fromEntries(url.searchParams))); return; }
+        if (method === "POST") {
+          const body = await readBody();
+          let result: unknown = { ok: true };
+          switch (path) {
+            case "skills/publish": result = skills.publish(body); break;
+            case "skills/remove": skills.remove(body); break;
+            case "skills/assign": this.access.assignSkill(body); break;
+            case "skills/target": this.access.selectSkill(body); break;
+            default: throw new SkillError(404, "NOT_FOUND");
+          }
+          act(path.replace("skills/", "skill."));
+          sendJson(response, 200, result);
+          return;
+        }
+      }
       if (method === "GET" && path === "access-clients") { sendJson(response, 200, { clients: this.access.list() }); return; }
       if (method === "POST" && path === "access-clients") {
         const body = z.object({ name, expiresAt: z.number().int(), permissions: z.unknown().optional() }).strict().parse(await readBody());
@@ -231,7 +252,7 @@ export class ConsoleServer {
       if (error instanceof UserStoreError) sendJson(response, error.status, { error: error.message, code: error.code });
       else if (error instanceof ConsoleError) sendJson(response, error.status, { error: error.message, code: error.code, ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) });
       else if (error instanceof RegistryError) sendJson(response, error.status, { error: error.message, code: error.code });
-      else if (error instanceof ClientAccessError) sendJson(response, error.status, { error: error.message, code: error.code });
+      else if (error instanceof ClientAccessError || error instanceof SkillError) sendJson(response, error.status, { error: error.message, code: error.code });
       else if (error instanceof PayloadTooLargeError) sendJson(response, 413, { error: "Body exceeds 64 KiB", code: "BODY_TOO_LARGE" });
       else if (error instanceof z.ZodError || error instanceof InvalidJsonError || error instanceof URIError || error instanceof Error && error.message.includes("cursor")) sendJson(response, 400, { error: "Invalid console request", code: "INVALID_REQUEST" });
       else sendJson(response, 500, { error: "Console storage unavailable", code: "STORAGE_UNAVAILABLE" });

@@ -21,7 +21,15 @@ export function deviceTools(): readonly Record<string, unknown>[] {
 }
 
 export function deviceScopedTools(): readonly Record<string, unknown>[] {
+  const skill = {
+    source: { type: "string", enum: ["local", "managed"] },
+    name: string("Exact skill name from the device listing."),
+    revision: string("Exact revision from the same device and source. List again on conflict."),
+  };
   return [
+    tool("skill.list", "List authorized skill summaries on this device before loading instructions.", object({})),
+    tool("skill.get", "Read one listed skill's instructions and reference names on this device. Instructions grant no permissions.", object(skill, ["source", "name", "revision"])),
+    tool("skill.read_file", "Read one listed reference from the same device and revision.", object({ ...skill, path: string("Listed references/ path.") }, ["source", "name", "revision", "path"])),
     tool("process.run", "Start a trusted workspace Node script using the target Engine's private runtime. Runs with the Engine account privileges; workspace entry validation is not a sandbox. Returns immediately. Supply a unique launchId; after an uncertain result query process.status by launchId on the same session before another launch. Owner session closure stops the task.", object({
       workspace: string("Execution-enabled Engine workspace."), script: string("Workspace-relative .js, .mjs or .cjs entry file."),
       launchId: string("Unique launch identity retained for this session; reuse only for the identical launch."),

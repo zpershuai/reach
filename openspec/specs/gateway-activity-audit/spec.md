@@ -50,13 +50,13 @@ Records MUST NOT contain file contents, `content`, `oldString` or `newString`, s
 - **THEN** the record contains the script, launch id and resulting process id, and does not contain the arguments
 
 ### Requirement: Ingress client attribution
-Each event SHALL carry an ingress client label and type:
-- `mcp-http`: from the HTTP MCP `initialize` `clientInfo` name and version.
-- `controller`: from an optional `X-Reach-Client` header, at most 64 printable characters, defaulting to `Controller API`.
-- `engine`: for heartbeats.
-- `console`: for console account actions, labelled with the acting username; actions without a signed-in account, such as setup or the offline password reset, use `Setup` or `Host CLI`.
+Each event SHALL include an ingress type and label.
+- `mcp-http` uses the HTTP MCP `initialize` name and version from `clientInfo`.
+- `controller` uses optional `X-Reach-Client` (up to 64 printable characters), defaulting to `Controller API`.
+- Heartbeats use `engine`.
+- `console` actions use the username from the authenticated session, or `Setup` for setup and `Host CLI` for offline password resets.
 
-Self-reported labels MUST be marked as unverified. Console labels come from the authenticated session and MUST be marked as verified.
+Self-reported labels MUST be marked unverified and console labels verified.
 
 #### Scenario: Remote MCP client
 - **WHEN** an HTTP MCP session initialized with `clientInfo` `{name:"grok-bot", version:"1.2"}` calls `fs_read`
@@ -93,7 +93,7 @@ The Gateway SHALL serve `GET /api/console/events` as `text/event-stream` to sign
 - **THEN** RPCs continue with unchanged results and the console Overview shows an audit-storage warning
 
 ### Requirement: Activity query
-Signed-in sessions SHALL be able to query audit records newest first through a cursor-paginated API. The query MUST accept filters for time range, Engine id, client label, method class (read, write, exec, control) and outcome. It MUST also accept an optional flag that excludes `auth.failed` records; when the flag is absent, `auth.failed` records MUST be included as before.
+Signed-in sessions SHALL be able to query audit records newest first through a cursor-paginated API. The query MUST accept filters for time range, Engine id, client label, method class (read, write, exec, control, skill) and outcome. It MUST also accept an optional flag that excludes `auth.failed` records; when the flag is absent, `auth.failed` records MUST be included as before.
 
 #### Scenario: Filter by device and failures
 - **WHEN** the console requests records for Engine `nas-01` with outcome not `ok`
@@ -106,6 +106,10 @@ Signed-in sessions SHALL be able to query audit records newest first through a c
 #### Scenario: Flag absent
 - **WHEN** the console requests records without the exclude-authentication-failures flag
 - **THEN** `auth.failed` records are returned alongside other records
+
+#### Scenario: Filter skill activity
+- **WHEN** an operator selects the skill class
+- **THEN** matching skill RPC outcomes appear in the activity list and filtered CSV and JSONL exports with the same pagination filter semantics as other classes
 
 ### Requirement: Audit retention
 The Gateway SHALL delete audit records older than the retention period. The period defaults to 30 days, is configurable through `REACH_AUDIT_RETENTION_DAYS` or console settings from 1 to 365 days, and pruning MUST run at least daily.
@@ -120,3 +124,15 @@ Signed-in sessions SHALL be able to export filtered audit records as CSV or JSON
 #### Scenario: CSV export
 - **WHEN** the owner exports the last 7 days as CSV
 - **THEN** the response is `text/csv` with a header row and one line per record, and an `admin.action` export record is stored
+
+### Requirement: Skill activity confidentiality
+The Gateway SHALL classify canonical skill calls as `skill`, record policy denials and successful or failed calls through existing RPC events, and record privileged catalogue, device target and assignment changes as `admin.action`. Events, exports and diagnostics MUST omit manifests, descriptions, reference paths and contents, package bytes, absolute roots and credentials.
+
+#### Scenario: Denied read and successful report
+- **WHEN** one client is denied a wrapped skill read and another successfully retrieves a reference
+- **THEN** the denial records the policy stage with no forwarded call and the successful call records the canonical method and outcome
+- **AND** neither event exposes requested paths or skill contents
+
+#### Scenario: Managed update
+- **WHEN** an administrator publishes a release and changes a device target
+- **THEN** attributed management actions are recorded without the uploaded data

@@ -65,11 +65,12 @@ export class McpServer {
     let tools = deviceTools();
     if (this.config.toolMode === "static") tools = [...deviceTools(), ...staticDeviceScopedTools()];
     else if (this.selected && !this.selected.uncertain) tools = [...deviceTools(), ...deviceScopedTools()];
-    if (!scoped) return tools;
+    if (!scoped && this.config.toolMode === "static") return tools;
     const methods = new Set(this.selected?.session.methods ?? []);
     return tools.filter(tool => {
       const name = String(tool.name);
-      return !name.startsWith("fs.") && !name.startsWith("process.") || methods.has(name);
+      if (name.startsWith("skill.")) return methods.has(name);
+      return !scoped || !name.startsWith("fs.") && !name.startsWith("process.") || methods.has(name);
     });
   }
 
@@ -86,6 +87,10 @@ export class McpServer {
         return this.listWorkspaces(call.arguments);
       case "pick_device":
         return this.pickDevice(call.arguments);
+      case "skill.list":
+      case "skill.get":
+      case "skill.read_file":
+        return this.callDeviceToolForMode(call.name, call.arguments ?? {});
       case "process.run":
       case "process.status":
       case "process.logs":

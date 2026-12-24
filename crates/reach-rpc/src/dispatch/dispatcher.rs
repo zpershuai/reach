@@ -181,6 +181,51 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn skill_session_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = crate::skills::device::Device::new(crate::skills::Roots {
+            local: Some(dir.path().to_owned()),
+            managed: None,
+        })
+        .unwrap();
+        let mut reg = crate::default_registry();
+        device.register(&mut reg);
+        let mut dispatcher =
+            SessionDispatcher::new("session-1".into(), reg, Duration::from_secs(2));
+        let mut workspace = workspace();
+        let mut session = SessionContext::new("session-1".into(), 0, 0, &mut workspace);
+        let mut req = envelope(
+            "a",
+            "tool.call",
+            json!({"name":"skill.list","arguments":{}}),
+            None,
+        );
+        assert_eq!(
+            dispatcher.dispatch(&mut session, &req, 0).unwrap(),
+            json!({"skills":[]})
+        );
+        assert_eq!(
+            dispatcher.dispatch(&mut session, &req, 0).unwrap_err(),
+            DUPLICATE_REQUEST_ID
+        );
+        req.request_id = "b".into();
+        req.deadline_at = Some("2020-01-01T00:00:00Z".into());
+        assert_eq!(
+            dispatcher
+                .dispatch(&mut session, &req, i64::MAX)
+                .unwrap_err(),
+            DEADLINE_EXCEEDED
+        );
+        req.request_id = "c".into();
+        session.cancel();
+        assert_eq!(
+            dispatcher.dispatch(&mut session, &req, 0).unwrap_err(),
+            SESSION_CLOSED
+        );
+    }
+
     #[test]
     fn binds_requests_to_the_session() {
         let mut workspace = workspace();

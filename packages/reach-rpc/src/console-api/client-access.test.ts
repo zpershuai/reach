@@ -179,3 +179,49 @@ test("identity list exposes approval and retained last usage without stale autho
     assert.equal(oauth().lastUsedAt, 2500);
   } finally { f.close(); }
 });
+
+test("skill assignments pin the identity, engine, source and revision through credential changes", () => {
+  const f = fixture();
+  try {
+    const permissions = ["engine-a", "engine-b"].map((engineId) => ({ ...readOnly[0], engineId }));
+    const key = { source: "local" as const, name: "report", revision: "a".repeat(64) };
+    for (const { engineId } of permissions) {
+      f.store.db.prepare("INSERT INTO engines(id,display_name,origin,created_at) VALUES(?,?,'seed',0)").run(engineId, engineId);
+      f.access.skills.sync(engineId, {
+        local: true,
+        managed: false,
+        sequence: 0,
+        applied: 0,
+        errors: [],
+        skills: [{ ...key, description: "example" }],
+      });
+    }
+    const id = f.access.create("same", 10000, permissions).client.id;
+    const other = f.access.create("same", 10000, permissions).client.id;
+    const assign = (principalId: string, engineId: string, policyRevision: number) =>
+      f.access.assignSkill({ principalId, policyRevision, enabled: true, skill: { ...key, engineId } });
+    assign(id, "engine-a", 1);
+    assert.throws(() => assign(id, "engine-b", 1));
+    assign(id, "engine-b", 2);
+    f.access.rotate(id, 20000);
+    f.reopen();
+    assert(f.access.hasSkill(id, "engine-b", key));
+    assert(!f.access.hasSkill(other));
+    assert(!f.access.hasSkill(id, "engine-b", { ...key, source: "managed" }));
+    assert(!f.access.hasSkill(id, "engine-b", { ...key, revision: "b".repeat(64) }));
+    f.access.setPolicy(id, readOnly);
+    assert(!f.access.hasSkill(id, "engine-b"));
+    assert(f.access.hasSkill(id, "engine-a"));
+    f.access.revoke(id);
+    assert(!f.access.hasSkill(id));
+    f.store.db
+      .prepare("INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at) VALUES('app','App','[]','none',1)")
+      .run();
+    f.access.approveOAuth("app", "same", readOnly);
+    assign("oauth:app", "engine-a", 1);
+    f.access.approveOAuth("app", "same", readOnly);
+    assert(!f.access.hasSkill("oauth:app"));
+  } finally {
+    f.close();
+  }
+});

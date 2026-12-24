@@ -156,6 +156,29 @@ const migrations = [
   CREATE INDEX console_sessions_user ON console_sessions(user_id);
   CREATE INDEX recovery_codes_user ON recovery_codes(user_id);
   DROP TABLE admin;`,
+  `CREATE TABLE skill_releases(
+    name TEXT, revision TEXT, description TEXT NOT NULL, files TEXT NOT NULL, published INTEGER NOT NULL,
+    PRIMARY KEY(name,revision));
+  CREATE TABLE skill_reports(
+    engine_id TEXT PRIMARY KEY REFERENCES engines(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL DEFAULT 0, sequence INTEGER NOT NULL DEFAULT 0,
+    reported INTEGER, local INTEGER, managed INTEGER, errors TEXT NOT NULL DEFAULT '[]');
+  CREATE TABLE skill_targets(
+    engine_id TEXT REFERENCES engines(id) ON DELETE CASCADE, name TEXT, revision TEXT, confirmed TEXT,
+    PRIMARY KEY(engine_id,name));
+  CREATE TABLE skill_inventory(
+    engine_id TEXT REFERENCES engines(id) ON DELETE CASCADE, source TEXT, name TEXT, revision TEXT NOT NULL, description TEXT NOT NULL,
+    PRIMARY KEY(engine_id,source,name));
+  CREATE TABLE client_skills(
+    principal_id TEXT REFERENCES client_principals(id) ON DELETE CASCADE,
+    engine_id TEXT REFERENCES engines(id) ON DELETE CASCADE, source TEXT, name TEXT, revision TEXT NOT NULL,
+    PRIMARY KEY(principal_id,engine_id,source,name));`,
+  // A disabled managed root cannot prove that a downloaded copy was erased.
+  // Existing targets may have been downloaded before this migration.
+  `CREATE TABLE skill_managed_copies(
+    engine_id TEXT REFERENCES engines(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    PRIMARY KEY(engine_id,name));
+  INSERT INTO skill_managed_copies SELECT engine_id,name FROM skill_targets;`,
 ];
 
 /** Owns the database connection; callers close it after draining audit writes. */

@@ -220,6 +220,11 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
     response.once("finish", () => {
       if (response.statusCode === 401) events?.authFailed(url.pathname, request.socket.remoteAddress ?? "unknown");
     });
+    if (url.pathname === "/engine/skills/sync" || url.pathname === "/engine/skills/package") {
+      if (!authentication || !access) { sendJson(response, 404, { error: "Not found" }); return; }
+      void access.skills.handle(request, response, url, () => registry.authenticate(bearerToken(request)));
+      return;
+    }
     if (url.pathname === "/mcp") {
       void mcp.handle(request, response);
       return;

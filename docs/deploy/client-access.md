@@ -12,7 +12,7 @@ Gateway has one administrator who manages independent delegated/OAuth client ide
 | Delegated token, `reach_ct_` | Persistent identity, explicit expiry and per-Engine/workspace policy; plaintext returned once on create/rotate |
 | OAuth access token, `reach_at_` | Approved application's persistent identity/current policy; one-hour access and rotating 30-day refresh tokens |
 | Existing legacy-global OAuth | Retains previous global authority during upgrade, marked Review required; Owner must restrict or explicitly review. Reviewed global access still equals Owner trust |
-| Engine token | Only the matching Engine's heartbeats/short-lived session token; no client/admin access |
+| Engine token | Only the matching Engine's heartbeats, short-lived session token, skill sync and targeted package downloads. No client or admin access |
 | Administrator cookie | Console only, no data-plane RPC. Client changes require Origin, CSRF and password confirmation within ten minutes |
 
 Delegated/OAuth administration requires `REACH_DATA_DIR`. Credentials are stored as digests; protect data/backups privately. Existing Owner Controller configuration remains compatible. Unauthenticated loopback development is locally trusted without client isolation; remote deployments require authentication and verified HTTPS/WSS.
@@ -117,3 +117,7 @@ Review every **Review required** entry. Prefer **Edit permissions** to restrict;
 Older Gateway rejects the new schema. Stop the candidate and restore the old binary with its matching pre-upgrade consistent snapshot, reusing env/seed settings. Never delete tables or lower schema version manually. Post-snapshot delegated identities/policy edits disappear; old versions lack those identities and may restore former global OAuth authority. Audit this first, verify recovery with a separate data directory and preserve the running installation.
 
 Isolated `client-policy.test.ts`, `client-access.test.ts`, `client-authorization.test.ts`, `auth.test.ts`, `oauth.test.ts`, `store.test.ts` and console tests cover these fields/lifecycles; they do not certify any production migration.
+
+## Skill assignments
+
+Use a separate delegated or OAuth identity per client. In Clients choose a visible Engine, source, name and exact revision. Only active matching copies are readable. Stale assignments remain visible to administrators. With no active assignment on a device, a scoped client receives `SKILL_NOT_FOUND` even on `skill.list`. HTTP MCP hides skill tools when no visible device has an active assignment. A device needs at least one existing workspace permission. File and execution rights remain independent. Reassign after updates. Rotation preserves assignments, revocation or new OAuth consent clears them. A shared Owner token, trusted loopback and legacy-global identities have global access. Managed removal blocks reads before disk cleanup. Revocation cannot retract previously delivered instructions.

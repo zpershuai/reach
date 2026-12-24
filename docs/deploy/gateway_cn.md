@@ -156,3 +156,7 @@ ssh deploy@gateway.example.com 'journalctl -u caddy -n 50 --no-pager'
 需要 HTTP 诊断时，在远端 `gateway.env` 加入 `REACH_HTTP_LOG=1`，然后执行 `docker compose up -d gateway` 重新创建服务，使环境变量生效。普通 `restart` 不会载入修改后的 env。日志记录路径、状态和耗时，不记录 Authorization 或 session token 查询参数；Caddy 若另启访问日志，也应检查其敏感信息处理。
 
 升级与回滚见 [operations.md](operations_cn.md)。
+
+## 托管技能
+
+迁移前备份私有数据，优先升级 Gateway。启用持久化和认证后，设备通过 `/engine/skills/sync` 和 `/engine/skills/package` 轮询，代理需直接转发这两个 POST 接口，禁止重定向。在技能页发布文本包，在设备页选择版本。最多存储 512 个版本。仅发布不会改变设备目标。断线或重启后保留待处理目标。首装需要设备确认，下载失败保留旧版本。卸载立即阻止访问。仅开启本地技能的设备可确认撤销并释放目标配额。若托管包可能已下载到磁盘，Gateway 会记住名称，在恢复托管后请求清理。要删除原副本，需重新启用原托管目录。两种来源都关闭后设备将停止轮询，请先卸载再关闭同步。降级需恢复匹配版本的数据库备份并核对之后的凭据撤销，再开放访问。

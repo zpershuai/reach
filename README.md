@@ -46,6 +46,8 @@ flowchart LR
 
 MCP tools: `list_devices`, `device_status`, `list_workspaces`, `fs_read`, `fs_list`, `fs_stat`, `fs_glob`, `fs_grep`, `fs_write`, `fs_edit`, `session_close`, `get_versions`, and (when enabled per workspace) `process_run`, `process_status`, `process_logs`, `process_stop`, `process_list`.
 
+Optional [device skills](docs/deploy/mcp.md) expose local and Gateway-managed instructions through `list_skills`, `get_skill` and `read_skill_file`, scoped to the device and client.
+
 ## Supported platforms and prerequisites
 
 | Component | Prebuilt Release assets | Build from source |

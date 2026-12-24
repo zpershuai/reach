@@ -236,3 +236,7 @@ Connector 在调用文件工具和 `process.run` 前检查会话、按需重建�
 新增 `process_run/status/logs/stop/list` HTTP 工具，均要求 `deviceId`。stdio 使用 `process.run/status/logs/stop/list`；dynamic 模式操作已选设备，static 模式要求 `deviceId`。它们通过 Gateway 在目标 Engine 上执行，使用该设备的私有 Node runtime。执行默认关闭，配置和调用示例见 [脚本任务](processes_cn.md)。
 
 HTTP `session_close` 保留 `closedDeviceId`，并返回 `closed` / `owned`：成功关闭自己的会话为 `true` / `true`；无会话的幂等调用为 `false` / `false`。他人或替代会话返回 `ENGINE_BUSY`，不会被关闭。
+
+## 设备技能
+
+HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 device_status 后重新列举。选择一条摘要，将 source、name、revision 和相同的 deviceId 传给 `get_skill`。读取 references 中列出的文件时，带上这些字段与 path 调用 `read_skill_file`。版本冲突时重新列举，撤权后缓存调用无法读取正文。stdio 使用 `skill.list`、`skill.get` 和 `skill.read_file`，先通过 list_workspaces 选择设备。静态模式每次带 deviceId，动态模式使用当前选择。技能说明不提供写入或执行权限。

@@ -233,3 +233,7 @@ A manually started `node .../dist/main.js` may print nothing while awaiting stdi
 HTTP `process_run/status/logs/stop/list` require deviceId. Stdio dotted methods use selected device dynamically or require deviceId statically. Gateway routes to target Engine/private Node. Execution defaults off; see [Script tasks](processes.md).
 
 HTTP `session_close` retains `closedDeviceId` and returns `closed`/`owned`: true/true for closing its own session, false/false for idempotent no-session calls. Foreign/replacement sessions return `ENGINE_BUSY` and stay open.
+
+## Device skills
+
+On HTTP call `list_skills({deviceId:"engine-a"})`. If connecting, poll device_status and repeat the list. Select a summary and pass its source, name and revision with the same deviceId to `get_skill`. For a path listed in references, pass the same fields plus path to `read_skill_file`. Refresh the list on revision conflict. After revocation a cached call cannot read the body. Use `skill.list`, `skill.get` and `skill.read_file` over stdio. Select a device with list_workspaces first. Static mode requires deviceId for each call. Dynamic mode uses the selection. Instructions never authorize file writes or process execution.

@@ -350,7 +350,7 @@ export function ActivityView({ snapshot }: { snapshot: Snapshot }) {
             onChange={(event) => select("methodClass", event.target.value)}
           >
             <option value="">{t("activity.allClasses")}</option>
-            {["read", "write", "exec", "control"].map((value) => (
+            {["read", "write", "exec", "control", "skill"].map((value) => (
               <option key={value} value={value}>
                 {t(
                   (
@@ -359,8 +359,9 @@ export function ActivityView({ snapshot }: { snapshot: Snapshot }) {
                       write: "activity.write",
                       exec: "activity.exec",
                       control: "activity.control",
+                      skill: "topology.skill",
                     } as const
-                  )[value as "read" | "write" | "exec" | "control"],
+                  )[value as "read" | "write" | "exec" | "control" | "skill"],
                 )}
               </option>
             ))}

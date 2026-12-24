@@ -1,3 +1,4 @@
+import { isSkill, skillParams, skillResults, type SkillKey } from "./skills.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { canonicalizeInvocation } from "./canonical.js";
@@ -125,6 +126,7 @@ export class ClientAuthorization {
   canMethod(principalId: string, method: string): boolean {
     const operation = operationClass(method);
     const policy = this.policy(principalId);
+    if (isSkill(method)) return policy.global || !!this.access?.hasSkill(principalId);
     return operation !== undefined && (policy.global || policy.permissions.some(permission => permission[operation]));
   }
 
@@ -209,6 +211,7 @@ export class ClientAuthorization {
       processWorkspaces: status.processWorkspaces?.filter(workspace => policy.global || permits(policy.permissions, engineId, workspace, "process.run")),
       methods: status.methods?.filter(method => {
         if (policy.global) return true;
+        if (isSkill(method)) return !!this.access?.hasSkill(principalId, engineId);
         const operation = operationClass(method);
         return operation !== undefined && policy.permissions.some(permission => permission.engineId === engineId && permission[operation]);
       }),
@@ -230,7 +233,26 @@ export class ClientAuthorization {
       if (operationClass(method) !== undefined && policy.global) return;
       if (typeof workspace !== "string" || !permits(policy.permissions, engineId, workspace, method)) throw new GatewayHttpError("/policy", 403, "PERMISSION_DENIED");
     };
+    const skillAllowed = (key?: SkillKey) => this.policy(principalId).global
+      ? !key || key.source === "local" || !!this.access?.skills.confirmed(engineId, key)
+      : !!this.access?.hasSkill(principalId, engineId, key);
+    const auditSkillDenial = (method: string, caller?: CallerContext, requestId?: unknown) => {
+      this.events?.emit("rpc.denied", {
+        engineId, method, methodClass: "skill", caller: caller && { ...caller, principalId },
+        requestId: typeof requestId === "string" ? requestId : undefined,
+        stage: "policy", outcome: "denied", code: "SKILL_NOT_FOUND",
+      });
+    };
     return {
+      authorizeSkill: (method, params, caller) => {
+        requireVisible();
+        if (!isSkill(method)) return false;
+        const parsed = skillParams[method].safeParse(params);
+        const key = method !== "skill.list" && parsed.success ? parsed.data as SkillKey : undefined;
+        if (skillAllowed(key)) return true;
+        auditSkillDenial(method, caller);
+        return false;
+      },
       status: () => this.view(engineId, api, principalId),
       open: (sessionId, caller) => sync(() => {
         requireVisible();
@@ -275,6 +297,29 @@ export class ClientAuthorization {
           try { invocation = canonicalizeInvocation(body.method, body.params as Record<string, unknown>); }
           catch { return rpcError(body, "INVALID_PARAMS"); }
           const { method, params } = invocation;
+          if (isSkill(method)) {
+            const checked = skillParams[method].safeParse(params);
+            if (!checked.success) return rpcError(body, "INVALID_PARAMS");
+            const denied = () => {
+              auditSkillDenial(method, caller, body.requestId);
+              return rpcError(body, "SKILL_NOT_FOUND");
+            };
+            const k = method === "skill.list" ? undefined : checked.data as SkillKey;
+            if (!skillAllowed(k)) return denied();
+            const status = api.status();
+            if (status.status === "ready" && !status.methods?.includes(method)) return rpcError(body, "SKILLS_UNAVAILABLE");
+            const reply = await api.rpc(body, caller && { ...caller, principalId }, this.authority(principal, engineId), receivedAt);
+            if (!this.valid(principal) || !this.visible(principalId, engineId) || !skillAllowed(k)) return denied();
+            if (reply.payload.error) return reply;
+            this.requireOwned(engineId,api,principalId,bound.sessionId);
+            const parsed = skillResults[method].safeParse(reply.payload.result);
+            if (!parsed.success) return rpcError(body,"INVALID_PARAMS");
+            const value = parsed.data;
+            if ("skills" in value) value.skills = value.skills.filter(skillAllowed);
+            else if (!k || value.name !== k.name || value.source !== k.source || value.revision !== k.revision ||
+                ("path" in value && value.path !== params.path)) return denied();
+            return { statusCode: reply.statusCode, payload: { type: "response", requestId: body.requestId, result: value } };
+          }
           let workspace = params.workspace;
           if (method.startsWith("process.") && !["process.run", "process.list"].includes(method)) {
             workspace = undefined;

@@ -12,7 +12,7 @@ Gateway 管理一个管理员账户。该账户管理独立 delegated 或 OAuth 
 | Delegated token，`reach_ct_` 前缀 | 一个持久化客户端身份、明确的到期时间、逐 Engine/workspace 的权限；创建和轮换时只返回一次明文 |
 | OAuth access token，`reach_at_` 前缀 | 批准应用的持久化身份及当前资源策略；有效 1 小时，refresh token 轮换并有效 30 天 |
 | 存量 legacy-global OAuth | 升级保留原来的全局权限，标记 Review required；Owner 必须收紧或明确复核。复核后仍是 Owner 等价的可信客户端 |
-| Engine token | 仅供对应 Engine 心跳和获取短期 session token；不能作为客户端或管理员凭据 |
+| Engine token | 仅供对应 Engine 心跳、获取短期 session token、同步技能和下载分配给本机的包。不能作为客户端或管理员凭据 |
 | 管理员 cookie | 仅供控制台；不能调用数据面 RPC。修改客户端需要 Origin、CSRF 和十分钟内密码重新认证 |
 
 Delegated 和 OAuth 管理要求启用 `REACH_DATA_DIR`。凭据只保存摘要，数据目录和备份仍须私有保护。Owner Controller 的旧配置保持兼容。没有配置认证的回环开发模式是本机可信模式，不提供客户端隔离；远程部署必须配置认证及经过验证的 HTTPS/WSS。
@@ -117,3 +117,7 @@ schema migration 3 在一个事务中创建身份、凭据和权限表，只把�
 旧 Gateway 不理解新 schema，会拒绝打开新数据库。回滚须停止候选 Gateway，将旧二进制与升级前的一致性快照成对恢复，复用原环境/seed 配置。不要手工删除新表或降低 schema version。快照之后创建的 delegated 身份及权限变更不会存在于旧快照；旧版不支持这些身份，且可能恢复旧 OAuth 全局权限，须事先审核。先在独立数据目录验证恢复；不要用候选测试替换正在运行的安装。
 
 上述字段和生命周期由 `client-policy.test.ts`、`client-access.test.ts`、`client-authorization.test.ts`、`auth.test.ts`、`oauth.test.ts`、`store.test.ts` 和控制台组件测试覆盖；这些隔离测试不代表任何生产安装已经迁移。
+
+## 技能授权
+
+每个客户端使用独立的 delegated 或 OAuth 身份。在客户端页选择可见设备、来源、名称和确切版本。只有已生效且匹配的副本可读。管理员仍可查看版本失效的绑定。设备上没有有效授权时，受限客户端调用 `skill.list` 也会收到 `SKILL_NOT_FOUND`。所有可见设备均无有效授权时，HTTP MCP 隐藏技能工具。设备需要至少一项已有工作区权限。技能不改变文件和执行权限。更新后需重新分配，令牌轮换保留授权，撤销身份或重新批准 OAuth 会清空分配。共享 Owner 令牌、可信回环和 legacy-global 身份拥有全局权限。托管卸载先阻止读取，再清理磁盘。撤权无法收回已交付的说明。

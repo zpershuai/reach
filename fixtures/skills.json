@@ -1,0 +1,52 @@
+{
+  "files": [
+    {
+      "path": "SKILL.md",
+      "content": "---\nname: report\ndescription: 生成报告\n---\nRead references/a.md"
+    },
+    {
+      "path": "references/a.md",
+      "content": "Résumé 🌍"
+    }
+  ],
+  "key": {
+    "source": "local",
+    "name": "report",
+    "revision": "061fa4297af35a2d675d9f8e2b09e0d79eeca1a85fad9a50dd539b5d3a44552d"
+  },
+  "invalid": [
+    "../a",
+    "references/../a",
+    "references//a",
+    "references/./a",
+    "references/a\\b",
+    "/references/a",
+    "scripts/a",
+    "references/.secret"
+  ],
+  "report": {
+    "sequence": 0,
+    "local": true,
+    "managed": false,
+    "skills": [
+      {
+        "source": "local",
+        "name": "report",
+        "revision": "061fa4297af35a2d675d9f8e2b09e0d79eeca1a85fad9a50dd539b5d3a44552d",
+        "description": "生成报告"
+      }
+    ],
+    "applied": 0,
+    "errors": []
+  },
+  "plan": {
+    "sequence": 1,
+    "generation": 1,
+    "targets": [
+      {
+        "name": "report",
+        "revision": "061fa4297af35a2d675d9f8e2b09e0d79eeca1a85fad9a50dd539b5d3a44552d"
+      }
+    ]
+  }
+}

@@ -394,10 +394,16 @@ pre.command { margin: 0; padding: 12px; border-radius: 8px; background: var(--su
 .recovery code { padding: 6px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); text-align: center; }
 .loading { min-height: 100vh; display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; color: var(--muted); }
 
-/* Skills (reserved) */
-.skills-reserved { max-width: 640px; }
-.skills-reserved ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
-
+/* Skill catalogues, drafts and assignments */
+.skill-stack, .skill-item { display: flex; flex-direction: column; align-items: stretch; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.skill-item { gap: 7px; background: var(--surface-2); border: 1px solid var(--line); padding: 14px; border-radius: 10px; align-items: flex-start; }
+.skill-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.skill-stack small { color: var(--muted); }
+.skill-stack input, .skill-row select, .skill-stack textarea { max-width: 100%; min-width: 0; }
+.skill-stack textarea, .skill-stack pre { width: 100%; white-space: pre-wrap; padding: 10px; border-radius: 8px; background: var(--surface-2); color: var(--ink); font: 13px/1.5 var(--f-mono); border: 1px solid var(--line); }
+.skill-stack code { font: 12px var(--f-mono); color: var(--accent); }
+.skill-stack label { display: grid; gap: 6px; min-width: 0; }
+.panel-head:has(.skill-row) { flex-wrap: wrap; }
 @media (max-width: 960px) {
   .columns { grid-template-columns: minmax(0, 1fr); }
 }

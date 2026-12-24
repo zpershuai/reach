@@ -47,7 +47,22 @@ fn main() {
         config.timeouts.connection_timeout,
     )
     .with_hardware(hardware);
-    let registry = default_registry();
+    #[allow(unused_mut)]
+    let mut registry = default_registry();
+    let roots = reach_rpc::skills::Roots::configured();
+    if roots.validate(&config.workspaces).is_err() {
+        eprintln!("CONFIGURATION_INVALID: check skill directories");
+        std::process::exit(1);
+    }
+    #[cfg(unix)]
+    let skills = reach_rpc::skills::device::Device::new(roots).unwrap_or_else(|_| {
+        eprintln!("CONFIGURATION_INVALID: cannot open skill directories");
+        std::process::exit(1);
+    });
+    #[cfg(unix)]
+    skills.register(&mut registry);
+    #[cfg(unix)]
+    let _skill_worker = skills.start(config.gateway.clone());
     reach_rpc::process::install_shutdown_handlers();
     let mut runtime = EngineRuntime::new(
         config.clone(),

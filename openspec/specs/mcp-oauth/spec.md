@@ -32,7 +32,7 @@ Registration MUST be rate limited per client address. Unapproved registrations S
 - **THEN** those requests do not invalidate the owner's pending approval
 
 ### Requirement: Owner approval with second factor
-Authorization SHALL use the code flow with S256 PKCE and exact redirect URI matching. The approval page MUST require the username and password of an enabled `admin` account, plus a fresh TOTP or recovery code when that account has TOTP enabled. It MUST share sign-in rate limits and audit, accept submissions only from the Gateway origin, and record approvals as admin actions naming the approving username. Accounts with role `user` MUST NOT be able to approve. Denial MUST redirect with `access_denied`. New approvals MUST require explicit Engine, workspace and read/write/execute selection without preselected global access.
+Authorization MUST use code flow, S256 PKCE and exact redirect URI matching. Accept only Gateway-origin submissions. Require an enabled `admin` username and password plus a fresh TOTP or recovery code if TOTP is enabled. Deny `user` accounts. Share sign-in rate limits and audit. Log approvals as admin actions with the approver's username. Redirect denials with `access_denied`. New approvals MUST explicitly select Engine, workspace and read/write/execute rights. Never preselect global access.
 
 #### Scenario: Native browser form
 - **WHEN** an admin submits the approval page in a browser

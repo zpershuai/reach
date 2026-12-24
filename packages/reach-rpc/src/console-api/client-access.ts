@@ -1,3 +1,5 @@
+import type { SkillKey } from "../skills.js";
+import { SkillStore, assignRequest, SkillError } from "./skills.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { parseClientPermissions, type ClientPermission } from "../client-policy.js";
 import { credentialDigest } from "./credentials.js";
@@ -43,7 +45,47 @@ export class ClientAccess {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
+  readonly skills: SkillStore;
+
+  hasSkill(id: string, engineId?: string, key?: SkillKey): boolean {
+    // Keep stale bindings for reapproval, but don't advertise them as usable.
+    const sql = `SELECT 1 FROM client_skills c JOIN skill_inventory i USING(engine_id,source,name,revision)
+      WHERE c.principal_id=? AND (c.source='local' OR EXISTS (
+        SELECT 1 FROM skill_targets t WHERE t.engine_id=c.engine_id AND t.name=c.name
+          AND t.confirmed=c.revision AND t.revision IS NOT NULL))` +
+      (engineId ? " AND c.engine_id=?" : "") + (key ? " AND c.source=? AND c.name=? AND c.revision=?" : "");
+    return Boolean(this.store.db.prepare(sql).get(id, ...(engineId ? [engineId] : []), ...(key ? [key.source, key.name, key.revision] : [])));
+  }
+
+  assignSkill(input: unknown): void {
+    const { principalId: id, policyRevision, skill: k, enabled } = assignRequest.parse(input);
+    this.store.transaction(() => {
+      const client = this.get(id);
+      if (client.revokedAt !== null || client.legacyGlobal || (client.expiresAt !== null && client.expiresAt <= this.now()) ||
+          !this.write("UPDATE client_principals SET policy_revision=policy_revision+1 WHERE id=? AND policy_revision=?").run(id, policyRevision).changes)
+        throw new SkillError(409, "SKILL_CONFLICT");
+      if (enabled) {
+        if (!client.permissions.some(p => p.engineId === k.engineId && (p.read || p.write || p.execute)) ||
+            !this.skills.confirmed(k.engineId, k) ||
+            !this.store.db.prepare("SELECT 1 FROM skill_inventory WHERE engine_id=? AND source=? AND name=? AND revision=?").get(k.engineId,k.source,k.name,k.revision))
+          throw new SkillError(409, "SKILL_UNAVAILABLE");
+        this.write("INSERT INTO client_skills VALUES(?,?,?,?,?) ON CONFLICT(principal_id,engine_id,source,name) DO UPDATE SET revision=excluded.revision")
+          .run(id,k.engineId,k.source,k.name,k.revision);
+      } else {
+        this.write("DELETE FROM client_skills WHERE principal_id=? AND engine_id=? AND source=? AND name=? AND revision=?").run(id,k.engineId,k.source,k.name,k.revision);
+      }
+    });
+    this.changed(id, "policy");
+  }
+
+  selectSkill(value: unknown): void {
+    const affected = this.skills.select(value);
+    this.invalidate();
+    for (const id of affected) this.changed(id, "policy");
+  }
+
   constructor(private readonly store: ConsoleStore, private readonly now = Date.now, private readonly logger: (message: string) => void = console.error) {
+    this.skills = new SkillStore(store, now);
     this.scheduleExpiry();
   }
 
@@ -83,6 +125,8 @@ export class ClientAccess {
     this.write("DELETE FROM client_permissions WHERE principal_id=?").run(principalId);
     const insert = this.write("INSERT INTO client_permissions (principal_id,engine_id,workspace,can_read,can_write,can_execute) VALUES (?,?,?,?,?,?)");
     for (const permission of permissions) insert.run(principalId, permission.engineId, permission.workspace, Number(permission.read), Number(permission.write), Number(permission.execute));
+    this.write(`DELETE FROM client_skills WHERE principal_id=? AND engine_id NOT IN
+      (SELECT engine_id FROM client_permissions WHERE principal_id=? AND (can_read OR can_write OR can_execute))`).run(principalId, principalId);
   }
 
   private issueCredential(principalId: string, expiresAt: number): string {
@@ -115,6 +159,7 @@ export class ClientAccess {
       this.write(`INSERT INTO client_principals (id,kind,oauth_client_id,display_name,created_at) VALUES (?,'oauth',?,?,?)
         ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,revoked_at=NULL,policy_revision=policy_revision+1,legacy_global=0,review_required=0`)
         .run(id, clientId, this.validateName(name), this.now());
+      this.write("DELETE FROM client_skills WHERE principal_id=?").run(id);
       this.writePermissions(id, permissions);
     });
     this.changed(id, "policy");
@@ -123,6 +168,7 @@ export class ClientAccess {
 
   invalidateOAuth(clientId: string): void {
     const id = `oauth:${clientId}`;
+    this.write("DELETE FROM client_skills WHERE principal_id=?").run(id);
     this.write("UPDATE client_principals SET policy_revision=policy_revision+1 WHERE id=?").run(id);
     this.changed(id, "revocation");
   }
@@ -222,6 +268,7 @@ export class ClientAccess {
     const client = this.get(id);
     if (client.revokedAt !== null) return;
     this.store.transaction(() => {
+      this.write("DELETE FROM client_skills WHERE principal_id=?").run(id);
       this.write("UPDATE client_principals SET revoked_at=?,policy_revision=policy_revision+1 WHERE id=?").run(this.now(), id);
       this.write("UPDATE client_credentials SET revoked_at=? WHERE principal_id=?").run(this.now(), id);
       if (client.kind === "oauth") this.write("DELETE FROM oauth_tokens WHERE client_id=(SELECT oauth_client_id FROM client_principals WHERE id=?)").run(id);

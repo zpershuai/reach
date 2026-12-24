@@ -17,6 +17,8 @@ export interface EngineStatus extends Omit<SessionStatus, "engineVersion"> {
 }
 
 export interface EngineApi {
+  /** Check cached HTTP skill tools before opening a session on a sleeping device. */
+  authorizeSkill?(method: string, params: Record<string, unknown>, caller: CallerContext): boolean;
   status(): EngineStatus;
   open(sessionId: string, caller?: CallerContext): EngineResult;
   renew(sessionId: string): EngineResult;

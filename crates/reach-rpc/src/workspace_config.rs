@@ -98,7 +98,9 @@ impl WorkspaceSet {
                 },
             );
         }
-        Ok(Self { entries })
+        let next = Self { entries };
+        crate::skills::Roots::configured().validate(&next)?;
+        Ok(next)
     }
 
     pub fn roots(&self) -> HashMap<String, PathBuf> {
