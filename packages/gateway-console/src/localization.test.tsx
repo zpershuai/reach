@@ -18,16 +18,22 @@ vi.mock("./api", async (original) => ({
   api: vi.fn(),
 }));
 afterEach(() => vi.restoreAllMocks());
-function assertNoEnglishUI(english: object = en, chinese: object = zhCN): void {
+function collectEnglishLabels(english: object, chinese: object, labels: Set<string>): void {
   for (const [key, value] of Object.entries(english)) {
     const translated = (chinese as Record<string, unknown>)[key];
     if (typeof value === "object")
-      assertNoEnglishUI(value, translated as object);
+      collectEnglishLabels(value, translated as object, labels);
     else if (value !== translated && !value.includes("{{"))
-      expect(screen.queryAllByText(value, { exact: true }), value).toHaveLength(
-        0,
-      );
+      labels.add(value);
   }
+}
+
+const englishLabels = new Set<string>();
+collectEnglishLabels(en, zhCN, englishLabels);
+
+function assertNoEnglishUI(): void {
+  // Use the same normalized exact text as queryAllByText(string), in one DOM pass.
+  expect(screen.queryAllByText((text) => englishLabels.has(text))).toHaveLength(0);
 }
 
 it("renders Chinese navigation and reconnect status", async () => {
