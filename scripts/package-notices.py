@@ -16,6 +16,12 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
+# Upstream LICENSE-MIT from rust-lang/rust tag 1.96.0 and COPYRIGHT from
+# https://musl.libc.org/releases/musl-1.2.5.tar.gz, preserved byte-for-byte.
+RUNTIME_NOTICES = {
+    "rust-1.96.0-LICENSE-MIT.txt": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
+    "musl-1.2.5-COPYRIGHT.txt": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
+}
 LEGAL = re.compile(r"(?i)^(?:licen[cs]es?|copying|notice|copyright|authors)(?:[._-]|$)")
 
 
@@ -44,6 +50,20 @@ def safe_write(root, relative, data):
     target = root.joinpath(*parts.parts)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
+
+
+def runtime_notice(filename, url, cached=None):
+    expected = RUNTIME_NOTICES.get(filename)
+    if cached and cached.is_file():
+        data = cached.read_bytes()
+    elif expected:
+        data = (ROOT / "scripts/notices" / filename).read_bytes()
+    else:
+        # An unpinned compiler must never inherit the pinned compiler's notice.
+        data = download(url)
+    if expected and hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Runtime notice checksum differs: {filename}")
+    return data
 
 
 def crate_licenses(package, destination, cargo_home, archives):
@@ -89,13 +109,13 @@ def collect(component, output, source=ROOT, cargo_home=None, archives=None, npm_
             futures = [pool.submit(crate_licenses, p, licenses, cargo_home, archives) for p in packages]
             inventory = [future.result() for future in futures]
         # The runtime uses Rust standard libraries and the Linux asset statically links musl.
-        for name, url in {
-            "rust-LICENSE-MIT.txt": f"https://raw.githubusercontent.com/rust-lang/rust/{rust_version}/LICENSE-MIT",
-            "musl-COPYRIGHT.txt": "https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5",
+        for name, (filename, url) in {
+            "rust-LICENSE-MIT.txt": (f"rust-{rust_version}-LICENSE-MIT.txt",
+                                     f"https://raw.githubusercontent.com/rust-lang/rust/{rust_version}/LICENSE-MIT"),
+            "musl-COPYRIGHT.txt": ("musl-1.2.5-COPYRIGHT.txt", "https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5"),
         }.items():
             cached = archives / name.removesuffix(".txt") if archives else None
-            data = cached.read_bytes() if cached and cached.exists() else download(url)
-            safe_write(licenses, f"runtimes/{name}", data)
+            safe_write(licenses, f"runtimes/{name}", runtime_notice(filename, url, cached))
         safe_write(licenses, "runtimes/rust-LICENSE-APACHE.txt", (source / "LICENSE").read_bytes())
         # libstd has its own dependencies in addition to this application's Cargo.lock.
         cached_runtime = archives / f"rust-{rust_version}" if archives else None

@@ -9,6 +9,14 @@ import YAML from 'yaml';
 const release = YAML.parse(fs.readFileSync('.github/workflows/release.yml', 'utf8'));
 const verify = YAML.parse(fs.readFileSync('.github/workflows/verify.yml', 'utf8'));
 
+test('component tags verify once through the release workflow and branch pushes stay covered', () => {
+  assert.deepEqual(verify.on.push.branches, ['**']);
+  assert.deepEqual(verify.on.push['tags-ignore'], release.on.push.tags);
+  assert.ok('workflow_call' in verify.on);
+  assert.equal(release.jobs.verify.uses, './.github/workflows/verify.yml');
+  assert.equal(release.jobs.verify.if, undefined);
+});
+
 test('fork and PR verification has no release secrets or write authority', () => {
   assert.equal(verify.permissions.contents, 'read');
   assert.ok('pull_request' in verify.on);

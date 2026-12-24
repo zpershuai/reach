@@ -2,6 +2,9 @@ name: Verify Reach
 
 on:
   push:
+    branches: ['**']
+    # release.yml already calls this entire workflow for component tags.
+    tags-ignore: ['engine-v*', 'gateway-v*']
   pull_request:
   workflow_call:
 

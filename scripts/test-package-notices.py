@@ -54,6 +54,25 @@ class NoticeTests(unittest.TestCase):
                 notices.crate_licenses(package, root / "out", root / "empty-cargo", root)
             self.assertFalse((root / "escape").exists())
 
+    def test_engine_runtime_notices_are_offline_and_verified(self):
+        version = json.loads((notices.ROOT / "scripts/toolchain.json").read_text())["rust"]
+        with tempfile.TemporaryDirectory() as directory, patch.object(notices, "download", side_effect=AssertionError("network")):
+            root = Path(directory)
+            (root / "LICENSE").write_text("fixture")
+            (root / "Cargo.lock").write_text("package = []")
+            runtime = root / f"rust-{version}"
+            runtime.mkdir()
+            (runtime / "COPYRIGHT-library.html").write_text("fixture")
+            notices.collect("engine", root / "out", source=root, archives=root, rust_version=version)
+            with tarfile.open(root / "out/third-party-licenses.tgz") as archive:
+                for name, pinned in [("musl-COPYRIGHT", "musl-1.2.5-COPYRIGHT.txt"),
+                                     ("rust-LICENSE-MIT", f"rust-{version}-LICENSE-MIT.txt")]:
+                    data = archive.extractfile(f"LICENSES/runtimes/{name}.txt").read()
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), notices.RUNTIME_NOTICES[pinned])
+            (root / "musl-COPYRIGHT").write_bytes(b"corrupted")
+            with self.assertRaisesRegex(ValueError, "Runtime notice checksum differs"):
+                notices.collect("engine", root / "bad", source=root, archives=root, rust_version=version)
+
     def test_missing_compiler_version_fails_before_network(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
