@@ -16,6 +16,15 @@ try {
   const replies = result.stdout.trim().split("\n").map(JSON.parse);
   assert.equal(replies[0].result.serverInfo.version, version);
   assert.equal(JSON.parse(replies[2].result.content[0].text).mcpVersion, version);
+  const catalog = spawnSync(process.execPath, [join(root, "dist/main.js")], {
+    cwd: root, env: { REACH_MCP_TOOL_MODE: "static", REACH_MCP_DEVICES_FILE: join(root, "devices.json") },
+    input: messages.slice(0, 2).map(JSON.stringify).join("\n") + "\n", encoding: "utf8", timeout: 5000,
+  });
+  assert.equal(catalog.status, 0, catalog.stderr);
+  const tools = JSON.parse(catalog.stdout.trim().split("\n")[1]).result.tools;
+  for (const name of ["skill.list", "skill.get", "skill.read_file"]) {
+    assert.ok(tools.find(tool => tool.name === name)?.inputSchema.required.includes("deviceId"), name);
+  }
   const cli = spawnSync(process.execPath, [join(root, "dist/main.js"), "--version"], { cwd: root, encoding: "utf8", timeout: 5000 });
   assert.equal(cli.status, 0, cli.stderr);
   assert.ok(cli.stdout.includes(version));

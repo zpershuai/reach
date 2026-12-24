@@ -2,7 +2,7 @@
 
 [English](versions.md) | 简体中文
 
-MCP、Engine、Gateway 各自维护独立的 SemVer 发布版本，当前 Engine 为 `0.3.2`，Gateway 为 `0.7.2`，独立 stdio MCP Connector 为 `0.4.0`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。版本不要求同步递增；一次发布只更新实际变更的组件。
+MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.4.0`、Gateway `0.10.0` 和独立 stdio MCP Connector `0.5.0`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
 
 Gateway `0.7.2` 和 Engine `0.3.2` 强化开源就绪能力：限定范围客户端身份、策略绑定 grant、更安全的管理员 setup token、诊断脱敏、发布/安装校验与文档。stdio MCP 代码无需更新，版本保持 `0.4.0`，`reach-rpc/1.0` 协议版本保持不变。
 
@@ -38,7 +38,8 @@ Gateway `0.4.0` 新增 MCP OAuth 授权，支持动态客户端注册、S256 PKC
 
 | 组合 | 状态 | 限制与可见结果 |
 | --- | --- | --- |
-| Gateway 0.7.x + Engine 0.3.x | 支持（当前） | 动态工作区、generation 撤销、执行许可列表全部可用 |
+| Gateway 0.10.0 + Engine 0.4.0 + stdio MCP 0.5.0 | 支持（当前） | 配置技能目录并授权后，选择设备并刷新工具列表即可使用技能。HTTP MCP 随 Gateway 更新。 |
+| Gateway 0.7.x + Engine 0.3.x | 支持 | 动态工作区、generation 撤销、执行许可列表全部可用 |
 | Gateway 0.7.x + Engine 0.2.x | 支持，降级 | 文件读写正常；Engine 不上报 generation，只有移除工作区才撤销 grant；不支持工作区文件热重载 |
 | Gateway 0.5–0.6 + Engine 0.3.x | 兼容，不推荐 | 文件读写正常；原名更换根目录后旧写入/执行 grant 最长仍可使用 5 分钟。先升级 Gateway |
 | Gateway < 0.5 | 未测试，不支持 | 缺少 `list_workspaces` 及当前授权模型；先升级 Gateway |
@@ -73,10 +74,10 @@ MCP 初始化响应的 `serverInfo.version` 返回当前 MCP 产物版本。所�
 
 ```json
 {
-  "mcpVersion": "0.4.0",
+  "mcpVersion": "0.5.0",
   "deviceId": "engine-a",
-  "gatewayVersion": "0.7.2",
-  "engineVersion": "0.3.2"
+  "gatewayVersion": "0.10.0",
+  "engineVersion": "0.4.0"
 }
 ```
 
@@ -89,8 +90,8 @@ MCP 初始化响应的 `serverInfo.version` 返回当前 MCP 产物版本。所�
 更新 Gateway 或 MCP 的包版本，例如：
 
 ```bash
-npm --prefix packages/reach-rpc version 0.7.2 --no-git-tag-version
-npm --prefix packages/grok-bot-mcp-connector version 0.4.0 --no-git-tag-version
+npm --prefix packages/reach-rpc version 0.10.0 --no-git-tag-version
+npm --prefix packages/grok-bot-mcp-connector version 0.5.0 --no-git-tag-version
 ```
 
 仅对实际更新的组件执行相应命令。Gateway 的 npm lockfile 由 npm 同步更新。Engine 修改 Cargo manifest 后运行 `cargo check --workspace` 更新 `Cargo.lock` 中的包版本。
