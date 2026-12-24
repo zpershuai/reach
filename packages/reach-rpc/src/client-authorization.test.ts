@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { request as httpRequest } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,8 @@ const owner = "c".repeat(48);
 const engineTokens = { "engine-a": "e".repeat(48), "engine-b": "f".repeat(48) };
 
 async function fixture(options: { realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
-  const directory = mkdtempSync(join(tmpdir(), "reach-scoped-clients-"));
+  // macOS can alias TMPDIR through /var. Engine skill roots must be canonical.
+  const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "reach-scoped-clients-"));
   let now = Date.now();
   const clock = () => options.realClock ? Date.now() : now;
   const store = new ConsoleStore(directory);
@@ -633,6 +634,10 @@ test("two real Engines isolate local and managed skills across REST, MCP HTTP an
   };
   const wait = async (check: (data: Record<string, any>) => boolean) => {
     for (let i = 0; i < 100; i++) {
+      for (const [id, child] of children) {
+        if (child.exitCode !== null || child.signalCode !== null)
+          assert.fail(`${id} exited before reporting skills (${child.signalCode ?? child.exitCode})`);
+      }
       if (check(await snapshot())) return;
       await delay(45);
     }

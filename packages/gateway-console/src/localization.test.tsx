@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
 import { api, ApiError } from "./api";
 import * as store from "./store";
@@ -421,23 +421,25 @@ it("reveals the current tab again when item widths change without scrolling the 
   });
   vi.spyOn(store.consoleStore, "start").mockResolvedValue();
   vi.spyOn(store.consoleStore, "stop").mockImplementation(() => {});
-  let resized!: ResizeObserverCallback;
+  const resize = new Map<Element, () => void>();
   const previousObserver = globalThis.ResizeObserver;
   globalThis.ResizeObserver = class {
+    readonly observe: (target: Element) => void;
     constructor(callback: ResizeObserverCallback) {
-      resized = callback;
+      this.observe = (target) => resize.set(target, () => callback([], this));
     }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
+    unobserve(target: Element) { resize.delete(target); }
+    disconnect() { resize.clear(); }
   };
   const tabs = overflowingTabs();
   try {
     render(<App />);
     const nav = await screen.findByRole("navigation");
     const list = nav.querySelector("ul")!;
+    // React can commit the navigation before its effect observes the tab row.
+    await waitFor(() => expect(resize.has(list)).toBe(true));
     list.scrollLeft = 0;
-    act(() => resized([], {} as ResizeObserver));
+    act(resize.get(list)!);
     expect(list.scrollLeft).toBe(160);
     list.scrollLeft = 0;
     act(() => {
