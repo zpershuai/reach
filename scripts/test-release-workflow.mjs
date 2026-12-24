@@ -40,7 +40,7 @@ test('only trusted tags with every gate and exact approval reach the protected p
     assert.ok(job.if.includes(condition), condition);
   }
   assert.equal(job.environment, 'public-release');
-  assert.deepEqual(job.permissions, { contents: 'write' });
+  assert.deepEqual(job.permissions, { contents: 'write', actions: 'read' });
   assert.equal(release.jobs.verify.uses, './.github/workflows/verify.yml');
   const publisher = job.steps.at(-1);
   assert.ok(publisher.run.indexOf('release-plan.py approve') < publisher.run.indexOf('--publish'));
@@ -132,5 +132,71 @@ test('every external Action is pinned to an immutable commit', () => {
         assert.match(item.uses, /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]+@[a-f0-9]{40}$/);
       }
     }
+  }
+});
+
+test('release reuses a verified push or falls back to the full matrix', () => {
+  assert.equal(release.jobs.version.permissions.actions, 'read');
+  assert.equal(release.jobs.verify.with.verified_run, '${{ needs.version.outputs.verified_run }}');
+  assert.equal(verify.on.workflow_call.inputs.verified_run.default, '');
+  assert.equal(verify.jobs.verify.if, "inputs.verified_run == ''");
+  assert.equal(verify.jobs.reuse.if, "inputs.verified_run != ''");
+  assert.equal(verify.jobs.packaging.needs, 'verify');
+  assert.ok(verify.jobs.verify.steps.some(s => s.uses?.startsWith('actions/cache@')));
+  assert.ok(!JSON.stringify(release).includes('actions/cache@'));
+});
+
+function runStep(script, data) {
+  const command = `
+    gh() {
+      if [[ "$2" == "--method" ]]; then echo "MUTATION $4"; return; fi
+      case "$2" in
+        */approvals) echo "$REVIEWS";;
+        */jobs?*) echo "$JOBS";;
+        */annotations) echo "$NOTES";;
+        *) exit 2;;
+      esac
+    }
+    ${script}`;
+  return spawnSync('bash', ['-eo', 'pipefail', '-c', command], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_REPOSITORY: 'example/repo', GITHUB_RUN_ID: '42', RUN_ID: '42', ...data },
+  });
+}
+
+test('only the scanned digest and human review of this environment authorize publication', () => {
+  const { candidate, publish } = release.jobs;
+  const scan = candidate.steps.find(step => step.id === 'scan');
+  assert.match(scan.run, /release-plan\.py prepare[\s\S]+candidate_sha256=\$digest[\s\S]+GITHUB_STEP_SUMMARY/);
+  assert.equal(candidate.outputs.digest, '${{ steps.scan.outputs.candidate_sha256 }}');
+  assert.equal(publish.steps.at(-1).env.REACH_APPROVED_CANDIDATE_SHA256, '${{ needs.candidate.outputs.digest }}');
+  assert.ok(!JSON.stringify(release).includes('vars.REACH_APPROVED_CANDIDATE_SHA256'));
+  const review = publish.steps.at(-2).run;
+  const approval = { state: 'approved', environments: [{ name: 'public-release' }], user: { type: 'User' } };
+  for (const [reviews, accepted] of [
+    [[approval], true], [[], false], [[{ ...approval, state: 'rejected' }], false],
+    [[{ ...approval, user: { type: 'Bot' } }], false], [[{ ...approval, environments: [{ name: 'other' }] }], false],
+  ]) {
+    const result = runStep(review, { REVIEWS: JSON.stringify(reviews) });
+    assert.equal(result.status === 0, accepted, result.stderr);
+  }
+});
+
+test('only unassigned macOS jobs get one isolated infrastructure retry', () => {
+  const workflow = YAML.parse(fs.readFileSync('.github/workflows/retry-runner.yml', 'utf8'));
+  const retry = workflow.jobs.retry;
+  assert.deepEqual(retry.permissions, { actions: 'write', checks: 'read' });
+  assert.ok(retry.if.includes("workflow_run.event == 'push'") && retry.if.includes('workflow_run.run_attempt == 1'));
+  assert.equal(retry.steps.length, 1);
+  assert.ok(!retry.steps[0].uses);
+  const job = { id: 1, name: 'engine (macos-15, engine-darwin-arm64)', run_attempt: 1, steps: [], conclusion: 'cancelled' };
+  const notes = [{ annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' }];
+  for (const [jobs, annotations, expected] of [
+    [[job], notes, true], [[job], [], false], [[{ ...job, name: 'publish' }], notes, false],
+    [[{ ...job, steps: [{}] }], notes, false], [[{ ...job, run_attempt: 2 }], notes, false],
+    [[job, { ...job, id: 2, conclusion: 'failure' }], notes, false],
+  ]) {
+    const result = runStep(retry.steps[0].run, { JOBS: JSON.stringify({ jobs }), NOTES: JSON.stringify(annotations) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), expected ? 'MUTATION repos/example/repo/actions/jobs/1/rerun' : '');
   }
 });

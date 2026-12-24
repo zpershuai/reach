@@ -73,16 +73,17 @@ A digest alone is not human approval. Review the exact candidate plus the comple
 
 The workflow derives candidate source identity from `github.repository`. It needs no source/target repository variables or cross-repository PAT. Official publication is restricted to `zpershuai/reach`; forks may build candidates but cannot enter the official publisher.
 
-The only write permission declared in the workflow is **`contents: write` on the `publish` job**. All version, verification, build and candidate jobs inherit `contents: read`. The publisher receives the automatic, repository-scoped, short-lived `github.token` as `GH_TOKEN`; it is not a manually stored secret. Checkout does not persist that publishing credential. No Actions, administration, workflow-write or package-write permission is requested, and no broad default workflow permission change is needed. The old source/target variables and dedicated release PAT are no longer used.
+The release workflow grants `contents: write` only to `publish`. It uses the repository-scoped GitHub token. The version check and publisher have `actions: read` for earlier verification results and the [workflow review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run). Builds and candidate scanning run without publication credentials.
 
-Two approval controls remain:
+Configure the [protected environment](https://docs.github.com/en/rest/deployments/environments#create-or-update-an-environment) named `public-release` before the first official tag. Add a trusted required reviewer, disable administrator bypass, and restrict it to the two tag patterns `engine-v*` and `gateway-v*`. A sole maintainer can permit self-review. Teams can require an independent reviewer. Verify the actual settings in GitHub.
 
-| Control | Purpose |
-| --- | --- |
-| `public-release` environment | Required reviewers, component-tag restrictions and no unreviewed administrator bypass |
-| `REACH_APPROVED_CANDIDATE_SHA256` environment variable | Reviewed digest printed by the candidate gate, bound to the exact manifest and optional scanned image archive |
+1. Open the tag run. Check the component, commit, candidate SHA-256 in the summary, scan results and the `approved-candidate` artifact. Complete the publication checklist.
+2. Use **Review deployments** to approve that run's `public-release` job. Each component has its own approval. Review again if the candidate is rebuilt.
+3. The publisher checks for a human approval for this environment in the run history. It passes the scan job's digest to the local validator as `REACH_APPROVED_CANDIDATE_SHA256`. The workflow ignores any shared environment variable of that name. The validator recomputes the candidate identity from the downloaded manifest, assets and optional image before any Release mutation.
 
-Configure the protected environment **before the first official tag run**. Otherwise GitHub can create an unprotected environment automatically. Select an actual trusted reviewer; preventing self-review requires someone other than the run's initiator to approve. Restrict deployment to tags `engine-v*` and `gateway-v*`, rather than branches. Build/verify/candidate jobs never reference the environment or publisher token. YAML alone cannot prove those remote protections exist, and preparing this change does not authorize creating or weakening them.
+The reusable verification workflow accepts evidence from a successful `verify.yml` push to the default branch of the same repository at the exact commit. Both OS jobs and packaging must have succeeded. When a matching push is running, the version job waits up to 20 minutes. Missing or inconclusive evidence triggers full verification. Published binaries are built separately from the Rust debug cache. Running the workflow tests locally requires `jq`.
+
+A separate `workflow_run` job has `actions: write` and `checks: read` only for [retrying a job](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-job-from-a-workflow-run). It never checks out code or downloads artifacts. For a default-branch or component-tag push, it can retry a single unassigned macOS job once if GitHub reports a hosted runner allocation failure and no steps ran. Test failures, publishing jobs, manual cancellations without that diagnostic and pull requests are excluded.
 
 Ordinary pushes/PRs verify only. `workflow_dispatch` builds a candidate and uploads its explicit asset allowlist, but cannot publish a Release. Only a component tag push on the official repository, descended from its default branch, can reach publish after verification, candidate review, the exact digest and environment approval. Changed bytes require a new candidate review and digest. Do not use `pull_request_target` to build untrusted code with write authority.
 

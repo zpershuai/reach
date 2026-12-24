@@ -1,0 +1,52 @@
+name: Retry an unassigned macOS runner
+
+on:
+  workflow_run:
+    workflows: ['Verify Reach', 'Release Reach component']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # This privileged job never checks out source or consumes artifacts.
+    if: >-
+      github.repository == 'zpershuai/reach' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt == 1 &&
+      contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion) &&
+      ((github.event.workflow_run.path == '.github/workflows/verify.yml' &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch) ||
+       (github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        (startsWith(github.event.workflow_run.head_branch, 'engine-v') ||
+         startsWith(github.event.workflow_run.head_branch, 'gateway-v'))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Retry only a confirmed hosted runner allocation failure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs=$(gh api "$repo/actions/runs/$RUN_ID/jobs?filter=latest")
+          job=$(jq -r '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | select(length == 1) | .[0]
+            | select(.run_attempt == 1 and (.steps | length) == 0)
+            | select(.name == "verify (macos-15-intel)" or
+                     .name == "verify / verify (macos-15-intel)" or
+                     .name == "engine (macos-15, engine-darwin-arm64)" or
+                     .name == "engine (macos-15-intel, engine-darwin-x64)")
+            | .id' <<<"$jobs")
+          [[ "$job" =~ ^[0-9]+$ ]] || exit 0
+          notes=$(gh api "$repo/check-runs/$job/annotations")
+          if jq -e 'any(.[]; .annotation_level == "failure" and
+              .message == "The job was not acquired by Runner of type hosted even after multiple attempts")' <<<"$notes" >/dev/null; then
+            gh api --method POST "$repo/actions/jobs/$job/rerun"
+          fi

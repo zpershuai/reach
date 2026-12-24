@@ -7,12 +7,31 @@ on:
     tags-ignore: ['engine-v*', 'gateway-v*']
   pull_request:
   workflow_call:
+    inputs:
+      verified_run:
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  reuse:
+    if: inputs.verified_run != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          VERIFIED_RUN: ${{ inputs.verified_run }}
+        run: |
+          [[ "$VERIFIED_RUN" =~ ^[1-9][0-9]*$ ]]
+          echo "Verified \`$GITHUB_SHA\` in [default-branch run $VERIFIED_RUN]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN)." >> "$GITHUB_STEP_SUMMARY"
+
   verify:
+    if: inputs.verified_run == ''
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     strategy:
       matrix:
         # Keep shared checks off the constrained ARM pool. Engine releases
@@ -34,6 +53,13 @@ jobs:
             package-lock.json
             packages/reach-rpc/package-lock.json
             packages/gateway-console/package-lock.json
+      - name: Cache Rust test builds
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            target/debug
+          key: test-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/toolchain.json', 'Cargo.lock', 'Cargo.toml', 'crates/**', '.cargo/**') }}
       - run: npm ci --ignore-scripts
       - run: npm --prefix packages/reach-rpc ci --ignore-scripts
       - run: bash scripts/verify.sh

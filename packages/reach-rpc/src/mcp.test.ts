@@ -161,15 +161,17 @@ test("MCP negotiates versions and enforces session, initialization and HTTP mess
   });
 });
 
-test("MCP lists registered devices, preserves cold-start intents and expires only its own sessions", async () => {
+test("MCP lists registered devices, preserves cold-start intents and expires only its own sessions", async (t) => {
+  // Freeze idle time across HTTP round trips. Keep the latency assertion on a real clock.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   await withGateway(async (url) => {
     const c = await client(url); await c.notify();
     const listed = (await c.tool("list_devices")).value.devices;
     assert.deepEqual(listed.map((device: any) => device.id), ["engine-a", "engine-b"]);
     assert.equal(listed[0].lastSeenAt, null);
-    const started = Date.now();
+    const started = performance.now();
     assert.equal((await c.tool("fs_read", { deviceId: "engine-a", workspace: "default", path: "note.txt" })).value.status, "connecting");
-    assert.ok(Date.now() - started < 1000);
+    assert.ok(performance.now() - started < 1000);
     const identity = (await status(url)).sessionId;
     for (let n = 0; n < 3; n++) {
       assert.equal((await c.tool("device_status", { deviceId: "engine-a" })).value.owned, true);
@@ -183,7 +185,7 @@ test("MCP lists registered devices, preserves cold-start intents and expires onl
     assert.equal((await status(url)).status, "none");
     const abandoned = await client(url); await abandoned.notify();
     await abandoned.tool("pick_device", { deviceId: "engine-b" });
-    await delay(140);
+    t.mock.timers.tick(81);
     assert.equal((await abandoned.post({ jsonrpc: "2.0", id: 9, method: "ping" })).status, 404);
     assert.equal((await status(url, "engine-b")).status, "none");
   }, { engines: [{ engineId: "engine-b", engineToken: otherToken }], mcp: { sessionIdleMs: 80 } });

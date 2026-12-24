@@ -19,8 +19,12 @@ concurrency:
 
 jobs:
   version:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
+      verified_run: ${{ steps.history.outputs.verified_run }}
       component: ${{ steps.tag.outputs.component }}
       version: ${{ steps.tag.outputs.version }}
       tag: ${{ steps.tag.outputs.tag }}
@@ -45,9 +49,18 @@ jobs:
             git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
           fi
 
+      - id: history
+        name: Check for verified default-branch commit
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-verification.py
+
   verify:
     needs: version
     uses: ./.github/workflows/verify.yml
+    with:
+      verified_run: ${{ needs.version.outputs.verified_run }}
 
   engine:
     needs: [version, verify]
@@ -120,6 +133,8 @@ jobs:
           include-hidden-files: true
 
   candidate:
+    outputs:
+      digest: ${{ steps.scan.outputs.candidate_sha256 }}
     needs: [version, verify, engine, gateway]
     if: >-
       always() && needs.version.result == 'success' && needs.verify.result == 'success' &&
@@ -161,13 +176,26 @@ jobs:
           python3 scripts/verify-release-assets.py complete .reach/release
           python3 scripts/install-publication-tools.py
           python3 scripts/prepare-public-source.py --revision "$GITHUB_SHA" --output .reach/public-candidate --record .reach/publication/source-export.json
-      - env:
+      - id: scan
+        name: Scan and identify the exact release candidate
+        env:
           COMPONENT: ${{ needs.version.outputs.component }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           image_args=()
           if [[ "$COMPONENT" == gateway ]]; then image_args=(--image-archive .reach/gateway-image-build.tar); fi
           python3 scripts/release-plan.py prepare .reach/release --record .reach/candidate.json --source .reach/public-candidate "${image_args[@]}"
-          python3 scripts/publish-release.py .reach/release --record .reach/candidate.json "${image_args[@]}"
+          digest=$(python3 scripts/publish-release.py .reach/release --record .reach/candidate.json "${image_args[@]}" | jq -er .candidateSha256)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "candidate_sha256=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $RELEASE_TAG"
+            echo "Source commit \`$GITHUB_SHA\`"
+            echo
+            echo "Candidate SHA-256 \`$digest\`"
+            echo
+            echo "Review the approved-candidate artifact and scan results before approving a deployment."
+          } >> "$GITHUB_STEP_SUMMARY"
       - if: needs.version.outputs.component == 'engine'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -217,10 +245,12 @@ jobs:
       github.repository == 'zpershuai/reach' &&
       needs.version.outputs.test_only == 'false' &&
       needs.version.result == 'success' && needs.verify.result == 'success' && needs.candidate.result == 'success'
+    name: Publish ${{ needs.version.outputs.tag }} · ${{ needs.candidate.outputs.digest }}
     environment: public-release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -237,9 +267,20 @@ jobs:
         with:
           name: gateway-image-build
           path: .reach
+      - name: Require a human review for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e 'any(.[]; .state == "approved" and .user.type == "User" and
+              any(.environments[]; .name == "public-release"))' >/dev/null || {
+            echo "::error::Missing public-release approval. Check the required reviewer policy."
+            exit 1
+          }
       - env:
           COMPONENT: ${{ needs.version.outputs.component }}
-          REACH_APPROVED_CANDIDATE_SHA256: ${{ vars.REACH_APPROVED_CANDIDATE_SHA256 }}
+          REACH_APPROVED_CANDIDATE_SHA256: ${{ needs.candidate.outputs.digest }}
           GH_TOKEN: ${{ github.token }}
         run: |
           image_args=()

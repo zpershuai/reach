@@ -158,8 +158,8 @@ describe("real Engine supervisor fixture", () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   // A cold Rust build is setup work, not part of the heartbeat deadline.
   before(() => {
-    execFileSync("cargo", ["build", "--quiet", "--locked", "-p", "reach-rpc", "--bin", "engine"], { cwd: root, timeout: 120_000 });
-  }, { timeout: 125_000 });
+    execFileSync("cargo", ["build", "--quiet", "--locked", "-p", "reach-rpc", "--bin", "engine"], { cwd: root, timeout: 600_000 });
+  }, { timeout: 605_000 });
   test("a real Engine acknowledges host-update health only after a successful heartbeat", { timeout: 20_000 }, async () => {
     const f = fixture("healthy");
     copyFileSync(join(root, "target/debug/engine"), f.binary);

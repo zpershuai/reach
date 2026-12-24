@@ -161,7 +161,7 @@ test("readiness timeout clears the same pending session intent", async () => {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ status, sessionId }));
   }, async (gatewayUrl) => {
-    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 30, 5, fetch, 100);
+    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 500, 25, fetch, 5000);
     await assert.rejects(client.openAndWait(), /did not become ready/);
     assert.equal(closes, 1);
     assert.equal(status, "none");
@@ -201,7 +201,7 @@ test("a lost open response still clears the accepted session intent", async () =
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ status, sessionId }));
   }, async (gatewayUrl) => {
-    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 100, 5, fetch, 100);
+    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 5000, 5);
     await assert.rejects(client.openAndWait());
     assert.equal(closes, 1);
     assert.equal(status, "none");
@@ -220,7 +220,7 @@ test("closing a replaced session cannot close the replacement", async () => {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ status: "ready", sessionId: replaced ? "other-session" : sessionId }));
   }, async (gatewayUrl) => {
-    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 100, 5);
+    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 5000, 5);
     await client.openAndWait();
     replaced = true;
     await assert.rejects(client.close(), /replaced/);
@@ -247,7 +247,7 @@ test("legacy Gateway ids are adopted once after heartbeat acquisition", async ()
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(reply));
   }, async (gatewayUrl) => {
-    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 500, 5);
+    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 5000, 5);
     assert.equal((await client.openAndWait()).sessionId, "legacy-id");
     await client.rpc("fs.read", {});
     assert.equal((await client.renew()).sessionId, "legacy-id");
@@ -268,7 +268,7 @@ test("an acknowledged intent cannot adopt a different first status id", async ()
       ? { status: "wanted", sessionId }
       : { status: "ready", sessionId: "other-owner" }));
   }, async (gatewayUrl) => {
-    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 100, 5);
+    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 5000, 5);
     await assert.rejects(client.openAndWait(), /replaced/);
     assert.equal(closes, 0);
   });
@@ -291,7 +291,7 @@ test("a missing active id is uncertain and does not erase the owned binding", as
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ status: closed ? "none" : "ready", ...(missingId ? {} : { sessionId }) }));
   }, async (gatewayUrl) => {
-    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 100, 5);
+    const client = new HttpGatewayClient({ id: "test", gatewayUrl }, 5000, 5);
     await client.openAndWait();
     missingId = true;
     await assert.rejects(client.close(), /no session id/);

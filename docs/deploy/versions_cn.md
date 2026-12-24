@@ -111,9 +111,9 @@ npm --prefix packages/grok-bot-mcp-connector version 0.4.0 --no-git-tag-version
 
 原 executable 资产名保持兼容。Engine 的平台声明绑定目标、编译器、组件版本和二进制摘要；公共声明包收集三个平台的声明。Linux x64 Engine 为静态 musl 二进制，用于 systemd Linux 和 x86_64 OpenWrt。macOS 分别使用 arm64 与 Intel runner。Gateway tar 包含构建输出、npm manifests、Compose/Dockerfile、宿主机 helpers 和许可证；镜像也包含同一声明。首次安装可选 updater 的 systemd 模板从对应公共源码取得，见 [运维](operations_cn.md#安装可选-github-release-updater)。
 
-发布 workflow 把只读 build/verify/candidate 与受 `public-release` environment 保护的 publish 分开。PR/fork 不接收发布凭据；手动 dispatch 只验证，不发布。正式发布要求配置的源码仓库、默认分支上的合法组件 tag、Linux/macOS 验证、Linux packaging、全部平台构建、资产检查与源码/资产/镜像层扫描成功，并批准**这一批确切字节**的 candidate 摘要。跨仓库 token 和可选 GHCR token 仅给 publish。目标仓库、environment protection 与 token 权限需在实际部署环境只读核验，文件中的 workflow 不证明它们已配置。
+正式发布时，在标签对应的 Actions 运行中核对提交、扫描结果和候选包 SHA-256，然后通过 **Review deployments** 批准 `public-release`。每次运行独立传递摘要，发布任务重新校验下载的文件，无需手工修改环境变量。同一提交可复用默认分支已通过的 Linux、macOS 和打包检查。PR、测试标签和手动构建均无法发布。
 
-发布说明采用审阅过的固定内容和公共源码链接，不复制私有提交说明。已有 tag 或 Release 会阻断发布；失败不覆盖或删除已有版本。下载回验必须覆盖全部资产，验证摘要、版本、平台、声明和可选 image digest；任一超时仍为 incomplete。
+发布说明采用审阅过的固定内容和公共源码链接，不复制私有提交说明。标签必须指向审核过的提交。已有同名 Release 或草稿会阻断发布，失败时不会覆盖或删除已有版本。下载回验必须覆盖全部资产，验证摘要、版本、平台、声明和可选 image digest；任一超时仍为 incomplete。
 
 构建、白名单、权限配置及回验命令见 [发布流程](../dev/releases.md)。本流程使用批准 HTTPS 渠道上的 SHA-256，并未实现发行者签名、SBOM 或来源证明。原有安装与自动更新的信任配置保持独立，不会因文档修改切换仓库或服务。
 
