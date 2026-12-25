@@ -247,6 +247,8 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 只有获得明确授权的客户端主体才能看到这些工具。下文使用 HTTP 名称。内置 stdio 先选择设备，再使用点号名称，例如 `credential.request`。动态模式省略 deviceId。全程使用同一个会话。
 
+按提示完成身份复验，重新核对审批内容并明确批准。审批页不可用或过期时请先核对原请求。处于 `depositing` 时，Gateway 可以在原会话内额外用最多两秒查询一次缺失的回执。轮询不会再次投递。审批结果未确认时请查询状态，不要自动重交审批。
+
 1. 调用 `credential_request({deviceId:"engine-a",consumerId:"synthetic",operation:"login",target:"https://login.example.test/"})`。设备连接中时，等待兼容设备就绪。返回 authorizationId、state、expiresAt 和 approvalUrl。私下将 HTTPS 链接交给指定审批人，并独立核对控制台来源。不要在聊天里索取密码，也不要将密码写入工具参数。
 2. 调用 `credential_status({deviceId:"engine-a",authorizationId})`。只有 granted 响应包含 handle。日志里不要记录链接、ID 和句柄。
 3. 仅调用一次 `credential_invoke({deviceId:"engine-a",authorizationId,handle})`。轮询状态获取回执。领取后仍需确认登录结果。分别查看 outcome 和 retention。
@@ -259,5 +261,9 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 在控制台客户端设置里指定主体、设备、已注册适配器、程序摘要、接收方指纹、操作、目标和审批人。直接和设备管理员核对两项摘要。指定管理员用可信浏览器打开链接并登录。先完成控制台身份复验，再核对页面上的全部字段。拒绝陌生请求。单次使用时只在此审批页输入应用密码，并在截止前批准。直接关闭页面会保留待审批状态。若页面过期而申请仍在等待，可以重新打开原链接。新页面会使旧表单失效。
 
 在临时 Linux 环境运行 `bash scripts/test-credential-linux.sh` 演练。测试使用断网容器内的回环连接、独立服务身份和合成值，检查拒绝、单次批准、重放拒绝和 retention 为 none 的回执。测试环境之外应验证 HTTPS。
+
+默认测试先读取对照文件，再通过断网容器内的 WebSocket 转发器分别延迟和丢弃投递回执、阻断单向和双向流量、丢弃关闭请求。设备可达时须能单次核实原授权。断流时审批结果须保持未确认，双方须释放会话，并能在新会话中重新读取对照文件。
+
+在获准的测试环境中与指定审批人安排十个互不重叠的一分钟时段。每轮新建会话，遇到 wanted、pending 或 connecting 时在时段内继续等待 ready。读取非敏感对照文件，申请单次合成凭据，由审批人复验并批准。确认 granted 后仅调用一次，核对 consumed、成功且无留存的回执并关闭会话。私下记录各阶段耗时，分别统计漏跑、受阻和未完成的时段。需十轮完整通过，自动审批演练不计入人工验收。
 
 隔离存储可用时，审批人可主动选择保存一小时，或批准使用一次已匹配的凭据。每次使用都需要重新申请并审批。先保存再登录，存储失败会阻止登录。要撤销已存凭据，请执行[本地移除步骤](../reference/protocol.md#private-retention-on-linux)。仅取消请求会保留已存凭据。

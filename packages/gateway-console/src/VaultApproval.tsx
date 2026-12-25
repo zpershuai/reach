@@ -52,7 +52,7 @@ export function VaultApproval({ locator }: { locator: string }) {
   const generation = useRef(0);
   const [review, setReview] = useState<Review>();
   const [reauth, setReauth] = useState(false);
-  const [result, setResult] = useState<"unknown" | "granted" | "denied" | "expired">();
+  const [result, setResult] = useState<"unknown" | "granted" | "denied" | "expired" | "unavailable">();
   const [busy, setBusy] = useState(false);
 
   const [invalid, setInvalid] = useState(false);
@@ -65,9 +65,12 @@ export function VaultApproval({ locator }: { locator: string }) {
     setReview(undefined);
     setResult("expired");
   }
-  function failure(error: unknown) {
+  function failure(error: unknown, submitted = false) {
+    clear();
     setReview(undefined);
     if (error instanceof ApiError && error.code === "REAUTH_REQUIRED") setReauth(true);
+    else if (!submitted || (error instanceof ApiError && error.code === "CREDENTIAL_NOT_FOUND"))
+      setResult("unavailable");
     else setResult("unknown");
   }
   async function lookup(mode: Mode = "once") {
@@ -113,6 +116,7 @@ export function VaultApproval({ locator }: { locator: string }) {
       }
     }
     setBusy(true);
+    let submitted = false;
     try {
       const payload =
         action === "approve" && review.scope.mode !== "reuse"
@@ -122,10 +126,11 @@ export function VaultApproval({ locator }: { locator: string }) {
       const body = { locator, revision: review.revision, action, payload: await payload };
       if (id !== generation.current) return;
       setReview(undefined);
+      submitted = true;
       const reply = await api<{ state: "granted" | "denied" | "unknown" }>("vault/decision", body);
-      if (id === generation.current) setResult(reply.state);
+      if (id === generation.current) setResult(reply.state === "granted" || reply.state === "denied" ? reply.state : "unknown");
     } catch (error) {
-      if (id === generation.current) failure(error);
+      if (id === generation.current) failure(error, submitted);
     } finally {
       setBusy(false);
     }

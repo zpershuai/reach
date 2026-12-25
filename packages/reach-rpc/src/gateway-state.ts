@@ -15,6 +15,7 @@ export interface PendingSession {
 export interface LiveSession {
   sessionId: string;
   socket: WebSocket;
+  monitor?: import("./session-liveness.js").SessionLiveness;
   /** True once the Engine has sent a valid `session.ready`. */
   ready: boolean;
   methods?: string[];
@@ -56,6 +57,7 @@ export class EngineSessionState {
     private readonly onStatusChange?: (status: ReturnType<EngineSessionState["sessionStatus"]>) => void,
   ) {}
   public notify = (metadataChanged = false): void => {
+    if (this.liveSession?.closed) this.liveSession.monitor?.closing();
     const status = this.sessionStatus();
     if (status.status === this.previousStatus && !metadataChanged) return;
     this.previousStatus = status.status;
@@ -146,7 +148,7 @@ export class EngineSessionState {
       return { statusCode: 503 as const, payload: { error: "session renew delivery failed" } };
     }
     if (this.leaseTimer) clearTimeout(this.leaseTimer);
-    this.leaseTimer = setTimeout(this.sessionLimitReached, Math.max(0, leaseExpiresAt - this.now()));
+    this.leaseTimer = setTimeout(() => { if (this.liveSession === session) this.sessionLimitReached(); }, Math.max(0, leaseExpiresAt - this.now()));
     this.resetIdleTimer?.();
     this.logger("Reach session renewed");
     return { statusCode: 200 as const, payload: { sessionId: session.sessionId, leaseExpiresAt: isoDate(leaseExpiresAt) } };

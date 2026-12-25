@@ -16,6 +16,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
+import { startRelay } from "./test-credential-relay.mjs";
 import { WebSocketServer } from "ws";
 import { binding, signCommand } from "./credential-signing.ts";
 import { sealCredential } from "./credential-envelope.ts";
@@ -157,7 +158,7 @@ const wss = new WebSocketServer({ server });
 const timer = setTimeout(() => {
   console.error("Credential test timeout");
   process.exit(1);
-}, 45000);
+}, 125000);
 try {
   await keyring();
   registration = enrollBrowser();
@@ -292,6 +293,7 @@ async function integration() {
   const logs = [];
   const gateway = createGateway({
     credentialSigningKey: privateKey,
+    liveness: { intervalMs: 2000, pongMs: 3500, closeMs: 1200 },
     authentication: { controllerToken, engineToken, engineId },
     logger: (l) => logs.push(l),
     heartbeatIntervalSeconds: 1,
@@ -335,7 +337,10 @@ async function integration() {
     approverId: 1,
     keyId: browser ? hash(Buffer.from(registration.recipient, "hex")) : scope.keyId,
   });
-  const engine = launch("./engine", [url], engineUid, {
+  const relay = await startRelay(gateway, url);
+  const fault = relay.control;
+  writeFileSync("/workspace/control.txt", "ready", {mode: 0o644});
+  const engine = launch("./engine", [relay.url], engineUid, {
     REACH_ENGINE_ID: engineId,
     REACH_ENGINE_TOKEN: engineToken,
     REACH_VAULT_REGISTRY: registry,
@@ -421,6 +426,10 @@ async function integration() {
     });
 
     assert.equal(review.context, binding(review.scope));
+    if (!process.argv.includes("--compat")) {
+      const reviewed = gateway.events.replay(0).findLast(event => event.action === "vault.review");
+      assert.equal(reviewed?.engineId, engineId);
+    }
     if (mode === "cancel") {
       assert.equal(JSON.parse(await call("cancel", { authorizationId })).state, "cancelled");
       return;
@@ -444,10 +453,24 @@ async function integration() {
                   ? secretMarker
                   : "synthetic",
           );
-    assert.equal(
-      (await admin("vault/decision", { locator, revision: review.revision, action: "approve", payload })).state,
-      "granted",
-    );
+    const before = { ...fault };
+    const decision = await admin("vault/decision", { locator, revision: review.revision, action: "approve", payload });
+    assert.equal(fault.deposits - before.deposits, 1);
+    if (fault.mode !== "normal") {
+      assert.equal(fault.dropped - before.dropped, 1);
+      assert.equal(fault.confirms - before.confirms, 1);
+      assert.equal(fault.invokes, before.invokes);
+      if (["one-way", "two-way"].includes(fault.mode)) {
+        assert.equal(decision.state, "unknown");
+        await until(() => fault.disconnected > before.disconnected && engineStatus().status === "none", 28000);
+        assert.equal(fault.invokes, before.invokes);
+        assert.equal(fault.deposits - before.deposits, 1);
+        assert.equal(await call("status", {authorizationId}), "CREDENTIAL_NOT_FOUND");
+        return;
+      }
+      if (fault.mode === "delay") await sleep(450);
+    }
+    assert.equal(decision.state, "granted");
     const { handle } = await status();
     assert.ok(handle);
     if (mode === "reuse" && badPassword === "revoked") {
@@ -488,6 +511,7 @@ async function integration() {
       console.log("Local removal blocked an already approved reuse");
       return;
     }
+    assert.equal(fault.invokes - before.invokes, 1);
     assert.equal(r.outcome, failSave || badPassword ? "failure" : "success");
     assert.equal(r.retention, failSave ? "failed" : mode === "save" ? "saved" : "none");
     assert.equal(await invoke(), "PERMISSION_DENIED");
@@ -500,7 +524,52 @@ async function integration() {
     );
     if (browser && !failSave && badPassword !== "redirect") await waitPage();
   }
+  const engineStatus = () => gateway.registry.engines.get(engineId).api.status();
+  async function until(check, timeout) {
+    const deadline = Date.now() + timeout;
+    while (!(await check())) {
+      assert.ok(Date.now() < deadline, "fixture did not recover within deadline");
+      await sleep(50);
+    }
+  }
+  async function controlRead() {
+    await until(async () => {
+      const result = JSON.parse(await http("list_workspaces", {}));
+      if (["connecting", "pending", "wanted"].includes(result.status)) return false;
+      assert.ok(result.workspaces.includes("docs"));
+      return true;
+    }, 8000);
+    assert.equal(JSON.parse(await http("fs_read", {workspace:"docs",path:"control.txt"})).content, "ready");
+  }
   try {
+    await controlRead();
+    if (process.argv.includes("--compat")) {
+      await sleep(17000);
+      assert.ok(fault.probes > 0);
+      await controlRead();
+      await http("session_close", {});
+      await controlRead();
+      console.log("Mixed peers passed probes and reads across a fresh open");
+    } else if (!browser) {
+      for (const mode of ["delay","lost","one-way","two-way"]) {
+        fault.mode = mode;
+        const prior = engineStatus().sessionId;
+        await exercise(http,"credential_");
+        fault.mode = "normal";
+        await controlRead();
+        assert.equal(engineStatus().sessionId === prior, ["delay","lost"].includes(mode));
+        console.log(mode, "deposit fault and control read passed");
+      }
+      const prior = fault.dropped;
+      fault.mode = "missing-close";
+      await http("session_close", {});
+      assert.equal(fault.dropped, prior + 1);
+      assert.equal(engineStatus().status, "none");
+      assert.ok(logs.includes("SESSION_CLOSE_TIMEOUT"));
+      fault.mode = "normal";
+      await controlRead();
+      console.log("Missing close and fresh session passed");
+    }
     await exercise(http, "credential_", "cancel");
     await exercise(http, "credential_", "deny");
     await exercise(http, "credential_");
@@ -534,6 +603,7 @@ async function integration() {
     scan("/private/.config/reach");
   } finally {
     engine.kill();
+    relay.close();
     gateway.close();
   }
 }

@@ -141,7 +141,23 @@ pub enum RuntimeEvent {
     },
 }
 
+const SESSION_FAILURES: [&str; 4] = [
+    "SESSION_PONG_TIMEOUT",
+    "SESSION_PING_FAILED",
+    "SESSION_PONG_FAILED",
+    "SESSION_READ_FAILED",
+];
+
 impl RuntimeEvent {
+    pub(super) fn session_failure(error: &str) -> Self {
+        let code = if SESSION_FAILURES.contains(&error) {
+            error
+        } else {
+            "SESSION_READ_FAILED"
+        };
+        Self::Message { line: code.into() }
+    }
+
     /// Service diagnostics never serialize peer-controlled identifiers or exception text.
     pub fn diagnostic(&self) -> serde_json::Value {
         use serde_json::json;
@@ -178,12 +194,12 @@ impl RuntimeEvent {
                     "HEARTBEAT_FAILED",
                     "SESSION_CONNECT_FAILED",
                     "SESSION_PROTOCOL_INVALID",
-                    "SESSION_READ_FAILED",
                     "PROCESS_CLEANUP_FAILED",
                     "WORKSPACE_RELOAD_FAILED",
                     "WORKSPACE_STATE_INVALIDATED",
                 ]
                 .into_iter()
+                .chain(SESSION_FAILURES)
                 .find(|code| line.starts_with(code))
                 .unwrap_or("ENGINE_LIFECYCLE");
                 json!({"event":"diagnostic","code":code})
@@ -195,6 +211,20 @@ impl RuntimeEvent {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn session_failures_preserve_only_known_transport_codes() {
+        for code in SESSION_FAILURES {
+            assert_eq!(
+                RuntimeEvent::session_failure(code).diagnostic()["code"],
+                code
+            );
+        }
+        assert_eq!(
+            RuntimeEvent::session_failure("SESSION_PONG_TIMEOUT: private").diagnostic()["code"],
+            "SESSION_READ_FAILED"
+        );
+    }
 
     #[test]
     fn diagnostic_allowlist_drops_identifiers_exceptions_and_unknown_methods() {

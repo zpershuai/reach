@@ -45,6 +45,10 @@ The Engine accepts exactly one configured Gateway origin: plaintext HTTP on loop
 
 One Agent controls one interactive Engine session through the Gateway. The session is a renewable lease: the Agent  **opens** it, **renews** it before its lease expires, and **closes** it when done. The Engine independently enforces its own bounds (`lease expiry`, `idle` timeout, `rotation`) as a fail-safe.
 
+During an active session each peer independently sends a WebSocket Ping every 15 seconds. The peer answers incoming Ping even while awaiting its own Pong. Only a matching Pong within 10 seconds satisfies that probe. Probe failure starts disconnect cleanup and backoff. The Engine resumes HTTP heartbeat after cleanup. Control frames do not count as tool activity, renew leases, confirm RPCs or extend idle, execution or rotation deadlines.
+
+The Gateway probes immediately on credential reply timeout unless a probe is outstanding. A silent connection normally fails within 25 seconds plus scheduling delay. When closing starts, a separate 10-second limit bounds the wait even if the peer answers Ping. A forced disconnect leaves remote cleanup unconfirmed. A replacement requires a fresh Agent open and a new session.
+
 Terminal 3 — open a session, wait for readiness, drive RPC, renew, and close:
 
 ```bash
@@ -251,6 +255,8 @@ This optional extension uses internal methods on a ready, owned session. The pub
 2. The trusted UI encrypts input for that Consumer or selects a matching protected reference. The Gateway checks current policy, identity and the immutable decision before signing `credential.deposit`. Acknowledgment releases an opaque handle to the requester.
 3. The Gateway signs a distinct `credential.invoke` only for a live owner and matching handle. Both Engine and vault verify the signature, command, scope, session and deadline. The authenticated Consumer must win a single atomic claim before delivery. A fresh transport request ID cannot renew it.
 4. Use `credential.status` for bounded outcomes and `credential.revoke` to invalidate unclaimed authority. Revocation and claim share a serialization point on the device. A lost response can mean an unknown outcome. Neither cancellation nor expiry undoes a completed claim.
+
+If a forwarded deposit reaches the local reply deadline (at most five seconds), the Gateway can send one signed, empty-payload `credential.status` with a fresh RPC ID on the original session. It has at most two additional seconds within the original lease and use window. Public status remains `depositing` until a valid matching grant or failure. A Pong cannot grant authority. Explicit errors and late replies never promote an uncertain result. An inconclusive check withholds the handle and triggers best-effort revocation.
 
 Session loss, key or registration replacement, policy withdrawal and restart invalidate live authorizations. Re-enroll changed keys through the local operator and update console pins independently. A saved record requires its own explicit retention decision and fresh authorization for each use. Revoke it locally to block outstanding references and schedule secure deletion.
 

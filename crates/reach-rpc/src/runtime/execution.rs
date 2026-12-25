@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::runtime::Clock;
 use super::transports::{rfc3339_to_epoch_millis, SessionIncoming, SessionTransport};
-use super::{SessionClosureReason, SessionContext, TimeoutPolicy};
+use super::{RuntimeEvent, SessionClosureReason, SessionContext, TimeoutPolicy};
 use crate::{RequestEnvelope, SessionDispatcher, SessionMessage, INVALID_PARAMS};
 
 const MAX_QUEUED_REQUESTS: usize = 16;
@@ -27,6 +27,7 @@ pub(super) struct ExecutionControl<'a> {
 pub(super) struct ExecutionResult {
     pub result: Result<Value, String>,
     pub closure: Option<SessionClosureReason>,
+    pub failure: Option<RuntimeEvent>,
 }
 
 impl ExecutionControl<'_> {
@@ -49,6 +50,7 @@ impl ExecutionControl<'_> {
         // hard execution bound tears down the session if a worker won't drain.
         let deadline = Instant::now() + self.timeouts.rpc_deadline;
         let mut closure = None;
+        let mut failure = None;
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| dispatcher.dispatch(context, envelope, now_ms));
             while !worker.is_finished() {
@@ -72,12 +74,16 @@ impl ExecutionControl<'_> {
                 match transport.recv() {
                     Ok(SessionIncoming::WouldBlock) => (self.sleep)(Duration::from_millis(1)),
                     Ok(SessionIncoming::Ping(payload)) => {
-                        self.last_activity_ms = now;
                         if transport.send_pong(&payload).is_err() {
+                            failure = Some(RuntimeEvent::session_failure("SESSION_PONG_FAILED"));
                             closure = Some(SessionClosureReason::Disconnected);
                         }
                     }
-                    Ok(SessionIncoming::Close { .. }) | Err(_) => {
+                    Err(error) => {
+                        failure = Some(RuntimeEvent::session_failure(&error));
+                        closure = Some(SessionClosureReason::Disconnected);
+                    }
+                    Ok(SessionIncoming::Close { .. }) => {
                         closure = Some(SessionClosureReason::Disconnected)
                     }
                     Ok(SessionIncoming::Text(text)) => {
@@ -140,7 +146,11 @@ impl ExecutionControl<'_> {
             context.cancel();
             self.queue.clear();
         }
-        ExecutionResult { result, closure }
+        ExecutionResult {
+            result,
+            closure,
+            failure,
+        }
     }
 }
 
@@ -181,6 +191,9 @@ mod tests {
                     clock.advance(2_000);
                 }
             }
+            if self.messages.is_empty() && self.advance_clock.is_none() {
+                return Err("SESSION_PONG_TIMEOUT".into());
+            }
             Ok(self
                 .messages
                 .pop_front()
@@ -200,6 +213,15 @@ mod tests {
 
     #[test]
     fn close_cancels_running_tool_and_discards_queued_write() {
+        cancel_queued(SessionClosureReason::AgentRequested);
+    }
+
+    #[test]
+    fn failed_probe_cancels_running_tool_and_discards_queued_write() {
+        cancel_queued(SessionClosureReason::Disconnected);
+    }
+
+    fn cancel_queued(reason: SessionClosureReason) {
         let started = Arc::new(Barrier::new(2));
         let mut registry = ToolRegistry::default();
         registry.register(Arc::new(SlowTool(
@@ -210,13 +232,18 @@ mod tests {
         let mut context = SessionContext::new("s".into(), 1_000_000, 0, &mut workspace);
         let mut dispatcher = SessionDispatcher::new("s".into(), registry, Duration::from_secs(1));
         let envelope = crate::parse_request_envelope(r#"{"type":"request","protocol":"reach-rpc","version":"1.0","sessionId":"s","requestId":"slow","method":"fs.slow","params":{}}"#).unwrap();
+        let mut messages = VecDeque::from([
+            r#"{"type":"request","requestId":"queued","method":"fs.write","params":{}}"#.into(),
+        ]);
+        if reason == SessionClosureReason::AgentRequested {
+            messages.push_back(
+                r#"{"type":"session.close","sessionId":"s","reason":"agent_requested"}"#.into(),
+            );
+        }
         let mut transport: Box<dyn SessionTransport> = Box::new(ControlTransport {
             started,
             first: true,
-            messages: VecDeque::from([
-                r#"{"type":"request","requestId":"queued","method":"fs.write","params":{}}"#.into(),
-                r#"{"type":"session.close","sessionId":"s","reason":"agent_requested"}"#.into(),
-            ]),
+            messages,
             advance_clock: None,
         });
         let clock = SharedClock::new(0);
@@ -228,7 +255,15 @@ mod tests {
             last_activity_ms: 0,
         };
         let outcome = execution.dispatch(&mut context, &mut dispatcher, &envelope, &mut transport);
-        assert_eq!(outcome.closure, Some(SessionClosureReason::AgentRequested));
+        assert_eq!(outcome.closure, Some(reason));
+        if reason == SessionClosureReason::Disconnected {
+            assert_eq!(
+                outcome.failure.unwrap().diagnostic()["code"],
+                "SESSION_PONG_TIMEOUT"
+            );
+        } else {
+            assert!(outcome.failure.is_none());
+        }
         assert!(context.is_cancelled());
         assert!(execution.queue.is_empty());
         assert_eq!(context.request_ids.len(), 1);

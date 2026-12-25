@@ -66,11 +66,15 @@ Providing Gateway URL in env and arguments fails startup. Remote HTTP is rejecte
 
 ## Sessions and heartbeats
 
+During a ready session both peers probe every 15 seconds with a 10-second Pong deadline. A forced close after 10 seconds of draining or a missed probe indicates a broken session. Check the original operation independently before opening a fresh session. Disconnect alone cannot confirm cleanup. Upgrade the Engine first because older Engines can count probes as idle activity and wait for lease expiry after a silent disconnect.
+
 Idle Engine only heartbeats. Controller open takes effect on the next heartbeat, then WSS connects. Default 120-second heartbeat can be lowered; selection need not be instantly ready.
 
 Session tokens expire after 30 seconds and work once. Do not copy/reuse them or treat old sockets as resumable. After restart/expiry/rotation open a new session; old grants may be invalid.
 
 Before multi-client tests let the previous client close/exit. Do not restart production just to investigate 409. RPC queues are bounded and file execution serial; reduce concurrency/check durations for overload/timeouts.
+
+In Activity, group console actions by the diagnostic request ID. For example, `vault.deposit / VAULT_ACK_TIMEOUT` followed by `vault.confirm / VAULT_CONFIRMED` and `vault.granted` means the device confirmed the grant on read-back. Only a later consumed success receipt confirms use. `REAUTH_REQUIRED` or `VAULT_REVIEW_UNAVAILABLE` stops approval before dispatch. `VAULT_NOT_SENT` indicates a local refusal, `VAULT_DEVICE_REJECTED` a remote error and `VAULT_INVALID_RECEIPT` an unusable reply. A timeout or `VAULT_TRANSPORT_LOST` followed by `vault.unknown` leaves delivery uncertain. Check for `SESSION_PONG_TIMEOUT` or `SESSION_CLOSE_TIMEOUT` in Gateway diagnostics. Never retry automatically or share approval URLs, identifiers or payloads.
 
 ## MCP startup and tools
 

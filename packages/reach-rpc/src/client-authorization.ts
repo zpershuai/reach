@@ -295,7 +295,7 @@ export class ClientAuthorization {
               current,
               caller: { ...caller, principalId },
               lease: Date.parse(api.status().leaseExpiresAt ?? ""),
-              forward: (method, payload) => api.forwardCredential!(sessionId, method, payload),
+              forward: (method, payload, deadline) => api.forwardCredential!(sessionId, method, payload, deadline),
             },
             action,
             params,

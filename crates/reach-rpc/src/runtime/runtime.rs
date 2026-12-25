@@ -608,8 +608,10 @@ impl EngineRuntime {
                     }
                 }
                 Ok(SessionIncoming::Ping(payload)) => {
-                    last_activity_ms = now_ms;
                     if transport.send_pong(&payload).is_err() {
+                        events
+                            .borrow_mut()
+                            .push(RuntimeEvent::session_failure("SESSION_PONG_FAILED"));
                         break 'drive SessionClosureReason::Disconnected;
                     }
                 }
@@ -638,10 +640,10 @@ impl EngineRuntime {
                     let wait = until_deadline.min(POLL_INTERVAL.as_millis() as i64);
                     (self.sleep)(Duration::from_millis(wait as u64));
                 }
-                Err(_) => {
-                    events.borrow_mut().push(RuntimeEvent::Message {
-                        line: "SESSION_READ_FAILED".into(),
-                    });
+                Err(error) => {
+                    events
+                        .borrow_mut()
+                        .push(RuntimeEvent::session_failure(&error));
                     break 'drive SessionClosureReason::Disconnected;
                 }
             }
@@ -821,6 +823,9 @@ fn handle_session_message(
                 return Ok(Flow::Continue);
             }
             let outcome = execution.dispatch(context, dispatcher, &envelope, transport);
+            if let Some(failure) = outcome.failure {
+                events.borrow_mut().push(failure);
+            }
             let result = match (outcome.result, outcome.closure) {
                 // A committed mutation can succeed while the session drains.
                 (Ok(result), _) => Ok(result),
@@ -1660,7 +1665,14 @@ mod tests {
     impl SessionTransport for FakeSession {
         fn recv(&mut self) -> Result<SessionIncoming, String> {
             match self.inbox.try_recv() {
-                Ok(message) => Ok(message),
+                Ok(message) => {
+                    if matches!(message, SessionIncoming::Ping(_)) {
+                        if let Some(clock) = &self.clock {
+                            clock.advance(600);
+                        }
+                    }
+                    Ok(message)
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if let (Some(clock), advance) = (self.clock.as_ref(), self.advance_on_empty_ms)
                     {
@@ -1995,6 +2007,42 @@ mod tests {
             event,
             RuntimeEvent::SessionClosed {
                 reason: SessionClosureReason::LeaseExpired,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn peer_probes_do_not_extend_application_idle_time() {
+        let clock = SharedClock::new(0);
+        let timeouts = TimeoutPolicy {
+            idle_timeout: Duration::from_secs(1),
+            ..TimeoutPolicy::default()
+        };
+        let (factory, _, _) = factory(
+            vec![
+                SessionIncoming::Ping(vec![1]),
+                SessionIncoming::Ping(vec![2]),
+            ],
+            Some(clock.clone()),
+            2000,
+        );
+        let mut engine = runtime(
+            test_config(0, timeouts),
+            Box::new(FakeHeartbeat::new(vec![Ok(lease_at(
+                "/session", 1_000_000,
+            ))])),
+            Box::new(factory),
+            Box::new(clock.clone()),
+        );
+        for _ in 0..5 {
+            engine.step().unwrap();
+        }
+        assert_eq!(clock.now_ms(), 1200);
+        assert!(engine.drain_events().iter().any(|e| matches!(
+            e,
+            RuntimeEvent::SessionClosed {
+                reason: SessionClosureReason::IdleTimeout,
                 ..
             }
         )));

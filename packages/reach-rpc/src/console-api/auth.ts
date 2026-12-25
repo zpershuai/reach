@@ -164,8 +164,12 @@ export class ConsoleAuth {
     if (!session) throw new ConsoleError(401, "Sign in required", "SIGN_IN_REQUIRED");
     if (mutation) this.checkCsrf(request, session.csrfToken);
     if (role === "admin" && session.user.role !== "admin") throw new ConsoleError(403, "Your account is read-only", "ROLE_FORBIDDEN");
-    if (recent && this.now() - session.reauthenticatedAt >= recentMs) throw new ConsoleError(403, "Re-authentication required", "REAUTH_REQUIRED");
+    if (recent) this.requireRecent(session);
     return session;
+  }
+
+  requireRecent(session: ConsoleSession): void {
+    if (this.now() - session.reauthenticatedAt >= recentMs) throw new ConsoleError(403, "Re-authentication required", "REAUTH_REQUIRED");
   }
 
   private checkCsrf(request: IncomingMessage, expected: string): void {

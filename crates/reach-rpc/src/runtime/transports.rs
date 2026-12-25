@@ -362,6 +362,66 @@ impl HeartbeatTransport for LocalHttpHeartbeatTransport {
 /// and rotation deadlines while no message is pending.
 pub struct LocalWebSocketSessionTransport {
     socket: WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    probe: SessionProbe,
+    pending_flush: Option<&'static str>,
+}
+
+const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct SessionProbe {
+    next: Instant,
+    sequence: u64,
+    deadline: Option<Instant>,
+}
+
+impl SessionProbe {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now + PROBE_INTERVAL,
+            sequence: 0,
+            deadline: None,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        send: impl FnOnce(Message) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(deadline) = self.deadline {
+            if now >= deadline {
+                return Err("SESSION_PONG_TIMEOUT".into());
+            }
+        } else if now >= self.next {
+            self.sequence += 1;
+            send(Message::Ping(self.sequence.to_be_bytes().to_vec().into()))?;
+            self.deadline = Some(now + PONG_TIMEOUT);
+            self.next = now + PROBE_INTERVAL;
+        }
+        Ok(())
+    }
+
+    fn pong(&mut self, now: Instant, payload: &[u8]) {
+        if self.deadline.is_some_and(|limit| now < limit) && payload == self.sequence.to_be_bytes()
+        {
+            self.deadline = None;
+        }
+    }
+}
+
+// Tungstenite buffers the frame on WouldBlock. Retry only the flush, never the frame.
+fn control_write(
+    result: tungstenite::Result<()>,
+    code: &'static str,
+) -> Result<Option<&'static str>, String> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(tungstenite::Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Ok(Some(code))
+        }
+        Err(_) => Err(code.into()),
+    }
 }
 
 impl LocalWebSocketSessionTransport {
@@ -382,24 +442,39 @@ impl LocalWebSocketSessionTransport {
 
 impl SessionTransport for LocalWebSocketSessionTransport {
     fn recv(&mut self) -> Result<SessionIncoming, String> {
-        match self.socket.read() {
-            Ok(Message::Text(text)) => Ok(SessionIncoming::Text(text.to_string())),
-            Ok(Message::Ping(payload)) => Ok(SessionIncoming::Ping(payload.to_vec())),
-            Ok(Message::Close(frame)) => Ok(SessionIncoming::Close {
-                code: frame.as_ref().map(|frame| frame.code.into()),
-                reason: frame
-                    .map(|frame| frame.reason.to_string())
-                    .unwrap_or_default(),
-            }),
-            // Pong / Binary / Frame are not part of the reach protocol.
-            Ok(_) => Ok(SessionIncoming::WouldBlock),
-            Err(tungstenite::Error::Io(error))
-                if error.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                Ok(SessionIncoming::WouldBlock)
-            }
-            Err(_) => Err("SESSION_READ_FAILED".to_owned()),
+        if let Some(code) = self.pending_flush {
+            self.pending_flush = control_write(self.socket.flush(), code)?;
         }
+        self.probe.poll(Instant::now(), |ping| {
+            self.pending_flush = control_write(self.socket.send(ping), "SESSION_PING_FAILED")?;
+            Ok(())
+        })?;
+        // Drain adjacent Pongs without sleeping, but yield to lease checks even under a flood.
+        for _ in 0..16 {
+            return match self.socket.read() {
+                Ok(Message::Pong(payload)) => {
+                    self.probe.pong(Instant::now(), &payload);
+                    continue;
+                }
+                Ok(Message::Text(text)) => Ok(SessionIncoming::Text(text.to_string())),
+                Ok(Message::Ping(payload)) => Ok(SessionIncoming::Ping(payload.to_vec())),
+                Ok(Message::Close(frame)) => Ok(SessionIncoming::Close {
+                    code: frame.as_ref().map(|frame| frame.code.into()),
+                    reason: frame
+                        .map(|frame| frame.reason.to_string())
+                        .unwrap_or_default(),
+                }),
+                // Binary / Frame are not part of the reach protocol.
+                Ok(_) => Ok(SessionIncoming::WouldBlock),
+                Err(tungstenite::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    Ok(SessionIncoming::WouldBlock)
+                }
+                Err(_) => Err("SESSION_READ_FAILED".to_owned()),
+            };
+        }
+        Ok(SessionIncoming::WouldBlock)
     }
 
     fn send(&mut self, text: &str) -> Result<(), String> {
@@ -409,9 +484,11 @@ impl SessionTransport for LocalWebSocketSessionTransport {
     }
 
     fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
-        self.socket
-            .send(Message::Pong(payload.to_vec().into()))
-            .map_err(|_| "SESSION_PONG_FAILED".to_owned())
+        self.pending_flush = control_write(
+            self.socket.send(Message::Pong(payload.to_vec().into())),
+            "SESSION_PONG_FAILED",
+        )?;
+        Ok(())
     }
 
     fn close(&mut self, code: u16, reason: &str) -> Result<(), String> {
@@ -474,7 +551,11 @@ fn connect_session(
         return Err(format!("session upgrade rejected: {}", response.status()));
     }
     LocalWebSocketSessionTransport::set_nonblocking(&socket, true)?;
-    Ok(Box::new(LocalWebSocketSessionTransport { socket }))
+    Ok(Box::new(LocalWebSocketSessionTransport {
+        socket,
+        probe: SessionProbe::new(Instant::now()),
+        pending_flush: None,
+    }))
 }
 
 #[cfg(test)]
@@ -483,6 +564,68 @@ mod tests {
     use crate::runtime::config::GatewayConfig;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn probes_match_only_the_current_response_before_its_deadline() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut probe = SessionProbe::new(start);
+        probe.poll(at(14), |_| panic!()).unwrap();
+        probe.poll(at(15), |_| Ok(())).unwrap();
+        probe.pong(at(16), &1u64.to_be_bytes());
+        probe.poll(at(29), |_| panic!()).unwrap();
+        probe.poll(at(30), |_| Ok(())).unwrap();
+        probe.pong(at(31), &1u64.to_be_bytes());
+        probe.pong(at(39), b"other");
+        probe.poll(at(39), |_| panic!()).unwrap();
+        probe.pong(at(40), &2u64.to_be_bytes());
+        assert!(probe.poll(at(40), |_| panic!()).is_err());
+        assert!(SessionProbe::new(start)
+            .poll(at(15), |_| Err("send failed".into()))
+            .is_err());
+    }
+
+    #[test]
+    fn control_frames_retry_only_transient_flush_failures() {
+        use std::io::ErrorKind;
+        let code = "SESSION_PING_FAILED";
+        let blocked = tungstenite::Error::Io(ErrorKind::WouldBlock.into());
+        let closed = tungstenite::Error::Io(ErrorKind::BrokenPipe.into());
+        assert_eq!(control_write(Err(blocked), code).unwrap(), Some(code));
+        assert_eq!(control_write(Ok(()), code).unwrap(), None);
+        assert_eq!(control_write(Err(closed), code).unwrap_err(), code);
+    }
+
+    #[test]
+    fn loopback_peer_can_probe_while_engine_waits_for_pong() {
+        use tungstenite::protocol::Role;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        for s in [&stream, &peer] {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+        let mut server = WebSocket::from_raw_socket(peer, Role::Server, None);
+        let mut engine = LocalWebSocketSessionTransport {
+            socket: WebSocket::from_raw_socket(
+                tungstenite::stream::MaybeTlsStream::Plain(stream),
+                Role::Client,
+                None,
+            ),
+            probe: SessionProbe::new(Instant::now() - PROBE_INTERVAL),
+            pending_flush: None,
+        };
+        server.send(Message::Ping(vec![9].into())).unwrap();
+        let SessionIncoming::Ping(payload) = engine.recv().unwrap() else {
+            panic!()
+        };
+        engine.send_pong(&payload).unwrap();
+        assert!(matches!(server.read().unwrap(), Message::Ping(_)));
+        assert!(matches!(server.read().unwrap(), Message::Pong(p) if p.as_ref() == [9]));
+        server.send(Message::Text("next".into())).unwrap();
+        assert_eq!(engine.recv().unwrap(), SessionIncoming::Text("next".into()));
+        assert!(engine.probe.deadline.is_none());
+    }
 
     #[test]
     fn rfc3339_round_trips_epoch_millis() {

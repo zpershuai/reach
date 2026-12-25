@@ -28,7 +28,7 @@ PYTHON
 rm -f "$stage/build.json"
 cp target/debug/{engine,reach-vault,reach-synthetic,reach-browser,reach-credential-remove} "$stage/"
 cp "$(command -v node)" "$stage/node"
-cp scripts/test-credential-linux.mjs packages/gateway-console/src/credential-envelope.ts packages/reach-rpc/src/credential-signing.ts "$stage/"
+cp scripts/test-credential-linux.mjs scripts/test-credential-relay.mjs packages/gateway-console/src/credential-envelope.ts packages/reach-rpc/src/credential-signing.ts "$stage/"
 mkdir "$stage/node_modules"
 cp -R packages/reach-rpc/dist packages/reach-rpc/package.json "$stage/"
 cp -R packages/reach-rpc/node_modules/zod "$stage/node_modules/"

@@ -1,8 +1,10 @@
 import { createHash, randomBytes, type KeyObject } from "node:crypto";
 import { z } from "zod";
+import { VaultAudit } from "./console-api/vault-audit.js";
 import type { Assignment, CredentialPolicy } from "./console-api/credential-policy.js";
 import type { CallerContext, GatewayEvents } from "./console-api/events.js";
 import {
+  CredentialFailure,
   credentialCommand,
   credentialResult,
   requestFields,
@@ -25,7 +27,7 @@ export interface CredentialRoute {
   lease: number;
   caller: CallerContext;
   current(): boolean;
-  forward(method: CredentialMethod, params: unknown): Promise<unknown>;
+  forward(method: CredentialMethod, params: unknown, deadline?: number): Promise<unknown>;
 }
 export interface CredentialAccess {
   allowed(params: unknown, caller: CallerContext): boolean;
@@ -112,15 +114,24 @@ export class CredentialCoordinator {
         if (!terminal.has(e.phase) && e.route.current()) void this.send(e, "credential.revoke").catch(() => {});
       }
   }
-  private revoke(e: Entry) {
-    if (e.route.current()) void this.send(e, "credential.revoke").catch(() => {});
+  private revoke(e: Entry, audit?: VaultAudit) {
+    if (!e.route.current()) {
+      audit?.record("revoke", "VAULT_NOT_SENT");
+      return;
+    }
+    const send = () => this.send(e, "credential.revoke");
+    void (audit ? audit.measure("revoke", send) : send()).catch(() => {});
   }
-  private async send(e: Entry, method: CredentialMethod, payload = "") {
+  private async send(e: Entry, method: CredentialMethod, payload = "", deadline?: number) {
     const scope = e.scope.mode === "pending" ? { ...e.scope, challenge: "" } : e.scope;
-    if (method !== "credential.revoke" && !this.current(e)) throw new Error("PERMISSION_DENIED");
+    if (method !== "credential.revoke" && !this.current(e)) throw new CredentialFailure("VAULT_AUTHORITY_LOST");
     const command = credentialCommand(method).parse(signCommand(this.key, method, scope, payload));
-    const result = await e.route.forward(method, command);
-    return credentialResult(method, e.scope.authorizationId, result);
+    const result = await e.route.forward(method, command, deadline);
+    try {
+      return credentialResult(method, e.scope.authorizationId, result);
+    } catch {
+      throw new CredentialFailure("VAULT_INVALID_RECEIPT");
+    }
   }
   private pending(locator: string, actor: number) {
     this.sweep();
@@ -152,7 +163,14 @@ export class CredentialCoordinator {
       context: binding(scope),
     };
   }
-  async decide(input: unknown, actor: number) {
+  private canGrant(e: Entry, scope: Scope, deadline: number) {
+    return e.phase === "depositing" && e.scope === scope && this.current(e) &&
+      e.route.sessionId === scope.sessionId && e.route.principalId === scope.principalId &&
+      e.route.engineId === scope.engineId && e.route.policyRevision === scope.policyRevision &&
+      this.now() < Math.min(deadline, scope.useUntil, e.route.lease);
+  }
+
+  async decide(input: unknown, actor: number, audit?: VaultAudit) {
     const decision = z
       .discriminatedUnion("action", [
         z.object({ locator: token, revision: token, action: z.literal("deny") }).strict(),
@@ -169,23 +187,44 @@ export class CredentialCoordinator {
       (scope.mode === "reuse" ? decision.payload !== undefined : !decision.payload)
     )
       return;
+    if (audit) audit.engineId = scope.engineId;
     e.review = undefined;
     if (decision.action === "deny") {
       e.phase = "denied";
-      await this.send(e, "credential.revoke").catch(() => {});
+      const revoke = () => this.send(e, "credential.revoke");
+      await (audit ? audit.measure("revoke", revoke) : revoke()).catch(() => {});
+      audit?.record("denied");
       return { state: "denied" };
     }
     e.scope = scope;
     e.phase = "depositing";
     try {
-      await this.send(e, "credential.deposit", scope.mode === "reuse" ? e.record : decision.payload);
-      if (!this.current(e) || e.phase !== "depositing" || this.now() >= scope.useUntil) throw new Error();
+      let cutoff = Math.min(scope.useUntil, e.route.lease);
+      try {
+        const deposit = () => this.send(e, "credential.deposit", scope.mode === "reuse" ? e.record : decision.payload, cutoff);
+        await (audit ? audit.measure("deposit", deposit) : deposit());
+      } catch (error) {
+        // Only a local waiter timeout permits a read-back, never a second deposit.
+        if (!(error instanceof CredentialFailure) || error.code !== "VAULT_ACK_TIMEOUT" || error.deadline === undefined)
+          throw error;
+        cutoff = Math.min(cutoff, error.deadline + 2000);
+        if (!this.canGrant(e, scope, cutoff)) throw new CredentialFailure("VAULT_AUTHORITY_LOST");
+        const confirm = async () => {
+          const receipt = await this.send(e, "credential.status", "", cutoff);
+          if (!("state" in receipt) || receipt.state !== "granted") throw new CredentialFailure("VAULT_UNCONFIRMED");
+          if (!this.canGrant(e, scope, cutoff)) throw new CredentialFailure("VAULT_AUTHORITY_LOST");
+        };
+        await (audit ? audit.measure("confirm", confirm) : confirm());
+      }
+      if (!this.canGrant(e, scope, cutoff)) throw new CredentialFailure("VAULT_AUTHORITY_LOST");
       e.phase = "granted";
       e.handle = random();
+      audit?.record("granted");
       return { state: "granted" };
-    } catch {
+    } catch (error) {
+      audit?.record("unknown", error instanceof CredentialFailure ? error.code : "VAULT_UNCONFIRMED");
       if (e.phase === "depositing") e.phase = "unknown";
-      if (!["cancelled", "cancelling"].includes(e.phase)) this.revoke(e);
+      if (!["cancelled", "cancelling"].includes(e.phase)) this.revoke(e, audit);
       return { state: "unknown" };
     }
   }

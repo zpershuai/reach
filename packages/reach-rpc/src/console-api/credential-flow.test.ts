@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { CredentialCoordinator, type CredentialRoute } from "../credential-coordinator.js";
 import { binding } from "../credential-signing.js";
-import { credentialCommand, type Scope } from "../credential-contract.js";
+import { CredentialFailure, credentialCommand, type Scope } from "../credential-contract.js";
 import type { CredentialPolicy } from "./credential-policy.js";
+import { VaultAudit } from "./vault-audit.js";
 import { GatewayEvents } from "./events.js";
 import { ActivityLog } from "./activity.js";
 import { AuditWriter } from "./audit.js";
@@ -303,5 +304,178 @@ test("a rejected recipient and a deposit expiring in flight both trigger revocat
     } finally {
       vault.close();
     }
+  }
+});
+
+test("a lost route before deposit is audited without sending or recording a second decision", async () => {
+  const { vault, route, forwarded } = scenario();
+  const events = new GatewayEvents(Date.now, () => {});
+  const audit = new VaultAudit(events);
+  try {
+    const { approvalUrl } = await vault.call(route, "request", request);
+    const locator = String(approvalUrl).split("/").pop();
+    const { revision } = vault.review({ locator }, 1)!;
+    // The route passes the pending lookup, then expires at the send boundary.
+    let checks = 0;
+    route.current = () => ++checks === 1;
+    const result = await vault.decide({ action: "approve", locator, revision, payload: "11".repeat(49) }, 1, audit);
+    assert.equal(result?.state, "unknown");
+    assert.ok(!forwarded.includes("credential.deposit"));
+    audit.record("rejected", "VAULT_NOT_SENT"); // An HTTP response write failed after the decision.
+    assert.deepEqual(events.replay(0).map(e => [e.action, e.code]), [
+      ["vault.deposit", "VAULT_AUTHORITY_LOST"],
+      ["vault.unknown", "VAULT_AUTHORITY_LOST"],
+      ["vault.revoke", "VAULT_NOT_SENT"],
+    ]);
+  } finally {
+    vault.close();
+  }
+});
+
+async function pendingDeposit(audit?: VaultAudit) {
+  const fixture = scenario();
+  const { route, vault, forwarded } = fixture;
+  const { authorizationId, approvalUrl } = await vault.call(route, "request", request);
+  const locator = String(approvalUrl).split("/").pop();
+  const { revision, scope } = vault.review({ locator }, 1)!;
+  const original = route.forward;
+  const deadline = scope.useUntil - 50000;
+  function signal() {
+    let resolve!: () => void, reject!: (reason: Error) => void;
+    const promise = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+    return { promise, resolve, reject };
+  }
+  const checking = signal();
+  const finish = signal();
+  route.forward = async (method, command, cutoff) => {
+    const result = await original(method, command);
+    if (method === "credential.deposit") {
+      assert.equal(cutoff, scope.useUntil);
+      fixture.advance(5000);
+      throw new CredentialFailure("VAULT_ACK_TIMEOUT", deadline);
+    }
+    if (method === "credential.status") {
+      checking.resolve();
+      assert.equal(cutoff, deadline + 2000);
+      assert.deepEqual(credentialCommand(method).parse(command).scope, scope);
+      assert.equal(credentialCommand(method).parse(command).payload, "");
+      await finish.promise;
+    }
+    return result;
+  };
+  const decision = vault.decide({ action:"approve", locator, revision, payload:"11".repeat(49) }, 1, audit);
+  await checking.promise;
+  const status = () => vault.call(route, "status", {authorizationId});
+  assert.equal((await status()).state,"depositing");
+  assert.equal((await status()).handle,undefined);
+  assert.deepEqual(forwarded.slice(2),["credential.deposit","credential.status"]);
+  return {...fixture, finish, decision, status, authorizationId};
+}
+
+test("one signed status read recovers a lost reply within the original authority", async () => {
+  const f = await pendingDeposit();
+  try {
+    f.finish.resolve();
+    assert.equal((await f.decision)?.state, "granted");
+    const granted = await f.status();
+    assert.ok(granted.handle);
+    assert.equal((await f.status()).handle, granted.handle);
+    assert.equal((await f.vault.call({...f.route,sessionId:"other"},"status",{authorizationId:f.authorizationId})).handle,undefined);
+    assert.deepEqual(f.forwarded.slice(2), ["credential.deposit","credential.status"]);
+  } finally { f.vault.close(); }
+});
+
+test("a late confirmation cannot beat cancellation, expiry, policy or session loss", async () => {
+  for (const race of ["cancel","late","expired","removed","disconnect","policy","missing"]) {
+    const f = await pendingDeposit();
+    try {
+      if (race==="cancel") await f.vault.call(f.route,"cancel",{authorizationId:f.authorizationId});
+      if (race==="late") f.advance(2000);
+      if (race==="expired") f.expire();
+      if (race==="removed") f.remove();
+      if (race==="disconnect") f.rotate();
+      if (race==="policy") f.route.policyRevision++;
+      if (race==="missing") f.finish.reject(new CredentialFailure("VAULT_ACK_TIMEOUT"));
+      else f.finish.resolve();
+      assert.equal((await f.decision)?.state, "unknown",race);
+      const result = await f.status();
+      assert.equal(result.handle, undefined);
+      if (race==="cancel") assert.equal(result.state,"cancelled");
+      assert.deepEqual(f.forwarded.filter(m=>m!=="credential.revoke").slice(2),["credential.deposit","credential.status"]);
+    } finally { f.vault.close(); }
+  }
+});
+
+test("invalid or inconclusive receipts and explicit errors cannot grant authority", async () => {
+  for (const mode of ["rejected","invalid","wrong-id","cancelled","extra","unknown","no-time"]) {
+    const {vault,route,forwarded,advance} = scenario();
+    try {
+      const {authorizationId,approvalUrl} = await vault.call(route,"request",request);
+      const locator=String(approvalUrl).split("/").pop();
+      const {revision,scope}=vault.review({locator},1)!;
+      const original=route.forward;
+      route.forward=async (method,command)=>{
+        const r=await original(method,command) as object;
+        if (method==="credential.deposit") {
+          if (mode==="rejected") throw new CredentialFailure("VAULT_DEVICE_REJECTED");
+          if (mode==="invalid") return {...r, extra:"bad"};
+          if (mode==="no-time") advance(55000);
+          throw new CredentialFailure("VAULT_ACK_TIMEOUT",scope.useUntil-50000);
+        }
+        if (mode==="wrong-id") return {...r,authorizationId:"cc".repeat(32)};
+        if (mode==="extra") return {...r,extra:"bad"};
+        return {...r,state:mode,outcome:mode==="unknown"?"unknown":"none"};
+      };
+      const decision=await vault.decide({locator,revision,action:"approve",payload:"11".repeat(49)},1);
+      assert.equal(decision?.state,"unknown");
+      assert.equal((await vault.call(route,"status",{authorizationId})).handle, undefined);
+      assert.equal(forwarded.filter(m=>m==="credential.status").length,["rejected","invalid","no-time"].includes(mode)?0:1);
+      assert.equal(forwarded.at(-1),"credential.revoke");
+    } finally {vault.close();}
+  }
+});
+
+test("approval stages correlate without exposing authority or depending on audit availability", async () => {
+  const dir = mkdtempSync(join(tmpdir(),"reach-approval-"));
+  const store = new ConsoleStore(dir);
+  const logs: string[] = [];
+  const events = new GatewayEvents(Date.now, msg=>logs.push(msg));
+  const audit = new AuditWriter(store, events);
+  const broken = new AuditWriter(store, events, msg=>logs.push(msg), ()=>{throw Error("private-marker");});
+  const activity = new ActivityLog(store,()=>30);
+  const attempt = new VaultAudit(events);
+  attempt.caller = { type:"console",label:"operator",verified:true };
+  const f = await pendingDeposit(attempt);
+  try {
+    broken.flush();
+    assert.equal(broken.storageHealth,false);
+    f.finish.resolve();
+    assert.equal((await f.decision)?.state,"granted");
+    const {handle}=await f.status();
+    assert.ok(handle);
+    audit.flush();
+    const rows=store.db.prepare("SELECT * FROM activity ORDER BY id").all();
+    assert.deepEqual(rows.map(r=>r.method),["vault.deposit","vault.confirm","vault.granted"]);
+    assert.deepEqual(rows.map(r=>r.code),["VAULT_ACK_TIMEOUT","VAULT_CONFIRMED",null]);
+    assert.ok(rows.every(r=>r.request_id && r.request_id===rows[0].request_id && r.event_type==="admin.action" &&
+      typeof r.latency_ms==="number" && r.latency_ms>=0 && r.client_label==="operator"));
+    for (const code of ["VAULT_NOT_SENT","VAULT_DEVICE_REJECTED","VAULT_TRANSPORT_LOST","VAULT_INVALID_RECEIPT"] as const) {
+      const denied = new VaultAudit(events);
+      await assert.rejects(denied.measure("deposit",async()=>{throw new CredentialFailure(code);}));
+    }
+    await assert.rejects(attempt.measure("revoke",async()=>{throw Error("private-marker");}));
+    audit.flush();
+    const errors = store.db.prepare("SELECT code FROM activity WHERE id>3 ORDER BY id").all();
+    assert.deepEqual(errors.map(r=>r.code),["VAULT_NOT_SENT","VAULT_DEVICE_REJECTED","VAULT_TRANSPORT_LOST","VAULT_INVALID_RECEIPT","VAULT_UNCONFIRMED"]);
+    for (const format of ["csv","jsonl"] as const) {
+      const sink=Object.assign(new Writable({write(data,_,cb){logs.push(data.toString());cb();}}),{writeHead(){}});
+      await activity.export(sink as unknown as ServerResponse,format,{},events,"operator");
+    }
+    const all = JSON.stringify([logs,events.replay(0),store.db.prepare("SELECT * FROM activity").all()]);
+    for (const value of [handle,f.authorizationId,request.target,"11".repeat(49),"private-marker","https://gateway.example.test/console/"])
+      assert.ok(!all.includes(String(value)));
+  } finally {
+    f.vault.close(); broken.close(); audit.close(); activity.close(); store.close();
+    rmSync(dir,{recursive:true,force:true});
   }
 });

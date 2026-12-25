@@ -1,3 +1,4 @@
+import { CredentialFailure } from "./credential-contract.js";
 import { WebSocket } from "ws";
 import { processSchemas } from "./process-contract.js";
 import { canonicalizeInvocation } from "./canonical.js";
@@ -12,6 +13,7 @@ export interface PendingRpc {
   resolve: (payload: Record<string, unknown>, bytes?: number) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  credential: boolean;
 }
 
 function leafMutation(
@@ -63,7 +65,7 @@ export class SessionRpcForwarder {
     for (const [requestId, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       this.noteTimedOutRequest(requestId);
-      pending.reject(new Error(reason));
+      pending.reject(pending.credential ? new CredentialFailure("VAULT_TRANSPORT_LOST") : new Error(reason));
       this.pendingRpcs.delete(requestId);
     }
   };
@@ -84,6 +86,9 @@ export class SessionRpcForwarder {
       return Promise.reject(new Error("too many pending rpcs"));
     }
 
+    const credential = typeof envelope.method === "string" && envelope.method.startsWith("credential.");
+    const deadline = typeof envelope.deadlineAt === "string" ? Date.parse(envelope.deadlineAt) : NaN;
+    if (credential && !(deadline > this.now())) return Promise.reject(new CredentialFailure("VAULT_NOT_SENT"));
     const payload = { ...envelope, sessionId: session.sessionId, type: "request", protocol: "reach-rpc", version: "1.0" };
     this.noteSeenRequest(requestId);
     return new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -92,14 +97,19 @@ export class SessionRpcForwarder {
         // Keep timed-out mutation IDs across teardown to prevent re-application.
         this.noteTimedOutRequest(requestId);
         if (!closeOnTimeout) {
+          if (credential) {
+            reject(new CredentialFailure("VAULT_ACK_TIMEOUT", deadline));
+            session.monitor?.probe();
+            return;
+          }
           resolve({ type: "error", requestId, error: { code: "DEADLINE_EXCEEDED" } });
           return;
         }
         reject(new Error("session rpc timeout"));
         // Stop forwarding; a mutation already past its commit boundary may finish.
         this.state.closeLiveSession(1011, "session rpc timeout");
-      }, Math.max(1, Date.parse(envelope.deadlineAt as string) - this.now()));
-      this.pendingRpcs.set(requestId, { resolve: (reply, bytes = 0) => { onResponseBytes?.(bytes); resolve(reply); }, reject, timer });
+      }, Math.max(1, deadline - this.now()));
+      this.pendingRpcs.set(requestId, { credential, resolve: (reply, bytes = 0) => { onResponseBytes?.(bytes); resolve(reply); }, reject, timer });
       this.state.resetIdleTimer?.();
       try {
         const text = JSON.stringify(payload);
@@ -110,7 +120,16 @@ export class SessionRpcForwarder {
           reject(new Error("message too large"));
           return;
         }
-        session.socket.send(text);
+        if (credential) {
+          session.socket.send(text, error => {
+            if (!error || this.pendingRpcs.get(requestId)?.timer !== timer) return;
+            clearTimeout(timer);
+            this.pendingRpcs.delete(requestId);
+            this.noteTimedOutRequest(requestId);
+            reject(new CredentialFailure("VAULT_TRANSPORT_LOST"));
+            session.monitor?.probe();
+          });
+        } else session.socket.send(text);
       } catch (error) {
         clearTimeout(timer);
         this.pendingRpcs.delete(requestId);

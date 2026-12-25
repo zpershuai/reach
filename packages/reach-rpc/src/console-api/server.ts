@@ -1,3 +1,4 @@
+import { VaultAudit } from "./vault-audit.js";
 import { SkillError } from "./skills.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -119,6 +120,7 @@ export class ConsoleServer {
     const path = url.pathname.slice("/api/console/".length);
     if (await this.auth.handle(path, request, response)) return;
     response.setHeader("cache-control", "no-store");
+    let attempt: VaultAudit | undefined;
     try {
       const mutation = !["GET", "HEAD"].includes(request.method ?? "");
       const recent = mutation && path.startsWith("vault/") || request.method === "DELETE" && path.startsWith("engines/")
@@ -127,7 +129,16 @@ export class ConsoleServer {
         || accountRouteNeedsRecent(path, request.method ?? "");
       // Deny by default: every mutation, and user management even when reading, needs the admin role.
       const adminOnly = path.startsWith("vault/") || mutation && !isSelfServiceRoute(path) || path === "skills/body" || path === "users" || path.startsWith("users/");
-      const authorize = () => this.auth.require(request, mutation, recent, adminOnly ? "admin" : "any");
+      const authorize = () => {
+        const session = this.auth.require(request, mutation, false, adminOnly ? "admin" : "any");
+        // Only attribute an attempt after session, CSRF and role checks, including when re-auth is due.
+        if (!attempt && this.vault && request.method === "POST" && (path === "vault/lookup" || path === "vault/decision")) {
+          attempt = new VaultAudit(this.events);
+          attempt.caller = { type: "console", label: session.user.username, verified: true };
+        }
+        if (recent) this.auth.requireRecent(session);
+        return session;
+      };
       const session = authorize();
       const actor: SessionUser = session.user;
       const act = (action: string): void => this.auth.action(action, actor);
@@ -145,15 +156,18 @@ export class ConsoleServer {
         return;
       }
       const method = request.method;
-      if (this.vault && method === "POST" && (path === "vault/lookup" || path === "vault/decision")) {
+      if (this.vault && attempt) {
         const body = await readBody();
-        const result = path === "vault/lookup" ? this.vault.review(body, actor.id) : await this.vault.decide(body, actor.id);
+        const result = path === "vault/lookup" ? this.vault.review(body, actor.id) : await this.vault.decide(body, actor.id, attempt);
         if (!result) {
-          act("vault.rejected");
+          attempt.record("rejected", "VAULT_REVIEW_UNAVAILABLE");
           sendJson(response, 404, { code: "CREDENTIAL_NOT_FOUND" });
           return;
         }
-        if ("state" in result) act("vault." + result.state);
+        if (!("state" in result)) {
+          attempt.engineId = result.scope.engineId;
+          attempt.record("review");
+        }
         sendJson(response, 200, result);
         return;
       }
@@ -290,6 +304,8 @@ export class ConsoleServer {
       }
       sendJson(response, 404, { error: "not found", code: "NOT_FOUND" });
     } catch (error) {
+      if (attempt) attempt.record("rejected", error instanceof ConsoleError && error.code === "REAUTH_REQUIRED"
+        ? "REAUTH_REQUIRED" : "VAULT_NOT_SENT");
       if (response.headersSent) { response.destroy(); return; }
       if (error instanceof UserStoreError) sendJson(response, error.status, { error: error.message, code: error.code });
       else if (error instanceof ConsoleError) sendJson(response, error.status, { error: error.message, code: error.code, ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) });

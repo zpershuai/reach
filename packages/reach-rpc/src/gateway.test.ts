@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { connect, type Socket } from "node:net";
@@ -9,6 +9,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import WebSocket, { WebSocketServer } from "ws";
+import { SessionRpcForwarder } from "./gateway-forwarder.js";
+import { EngineSessionState } from "./gateway-state.js";
+import { GrantStore } from "./grants.js";
+import { SessionLiveness } from "./session-liveness.js";
 import { GATEWAY_VERSION } from "./version.js";
 import {
   createGateway,
@@ -188,7 +192,7 @@ test("Gateway refuses incomplete or shared remote credentials", () => {
 
 async function openEngineSession(
   baseUrl: string,
-  options: { ready?: boolean } = {},
+  options: { ready?: boolean; autoPong?: boolean } = {},
 ): Promise<{ socket: WebSocket; sessionId: string; endpoint: string; token: string }> {
   await fetch(`${baseUrl}/session-wanted`, {
     method: "POST",
@@ -201,7 +205,7 @@ async function openEngineSession(
     body: JSON.stringify({ device: { id: "engine-1" } }),
   });
   const session = await heartbeat.json() as { endpoint: string; token: string; sessionId: string; leaseExpiresAt: string };
-  const socket = new WebSocket(`${wsBaseUrl(baseUrl)}${session.endpoint}?token=${session.token}`);
+  const socket = new WebSocket(`${wsBaseUrl(baseUrl)}${session.endpoint}?token=${session.token}`, { autoPong: options.autoPong ?? true });
   await once(socket, "open");
   if (options.ready !== false) {
     // A live Engine announces readiness before the Gateway forwards RPC.
@@ -466,6 +470,180 @@ test("session credentials are consumed once and require an explicit re-request",
     assert.ok(renewed.token);
     assert.notEqual(renewed.token, first.token);
   });
+});
+
+test("invalid credential deadlines reject asynchronously without reserving or sending a request", async () => {
+  const state = new EngineSessionState(Date.now, () => {}, 300_000, "/session");
+  let sent = 0;
+  const socket = { readyState: WebSocket.OPEN, send() { sent++; } } as unknown as WebSocket;
+  state.liveSession = { sessionId: "live", socket, ready: true, closed: false, leaseExpiresAt: Date.now() + 60_000 };
+  const forwarder = new SessionRpcForwarder(state, new GrantStore(Date.now), Date.now, 30_000);
+  for (const deadlineAt of [undefined, "invalid", new Date(0).toISOString()]) {
+    const reply = forwarder.forwardToEngine({ method: "credential.deposit", requestId: "test", deadlineAt }, false);
+    await assert.rejects(reply, { code: "VAULT_NOT_SENT" });
+  }
+  assert.equal(sent, 0);
+  assert.equal(forwarder.pendingRpcs.size, 0);
+  assert.equal(forwarder.seenRequestIds.size, 0);
+  assert.equal(forwarder.timedOutRequestIds.size, 0);
+});
+
+test("a failed probe cleans itself up before reporting failure even if the session was replaced", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let complete!: (error: Error) => void;
+  const socket = Object.assign(new EventEmitter(), {
+    ping(_token: string, _mask: boolean, callback: typeof complete) { complete = callback; },
+  });
+  const failures: string[] = [];
+  const monitor = new SessionLiveness(socket as unknown as WebSocket, { pongMs: 10 }, code => {
+    assert.equal(socket.listenerCount("pong"), 0);
+    failures.push(code);
+  });
+  monitor.ready();
+  monitor.probe();
+  complete(new Error("write failed"));
+  complete(new Error("late callback"));
+  monitor.closing();
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(failures, ["SESSION_PING_FAILED"]);
+});
+
+test("retirement drains waiters and stale callbacks cannot affect a replacement or another Engine", async t => {
+  const emit = WebSocketServer.prototype.emit;
+  let retired!: WebSocket;
+  const capture = t.mock.method(WebSocketServer.prototype, "emit", function (this: WebSocketServer, event: string | symbol, ...args: unknown[]) {
+    if (event === "connection") retired = args[0] as WebSocket;
+    return Reflect.apply(emit, this, [event, ...args]);
+  });
+  const gateway = createGateway({
+    logger: () => {},
+    authentication: { controllerToken: "c".repeat(48), engineId: "a", engineToken: "a".repeat(48) },
+    engines: [{ engineId: "b", engineToken: "b".repeat(48) }],
+    liveness: { intervalMs: 40, pongMs: 1000 },
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const address = gateway.address();
+  assert.ok(address && typeof address !== "string");
+  const url = "http://127.0.0.1:" + address.port;
+  const engine = (id: string) => gateway.registry.engines.get(id)!;
+  const open = async (id: string, sessionId: string) => {
+    const { api } = engine(id);
+    assert.equal(api.open(sessionId).statusCode, 200);
+    const res = await fetch(url + "/heartbeat", {
+      method: "POST", headers: { authorization: "Bearer " + id.repeat(48), "content-type": "application/json" },
+      body: JSON.stringify({ device: { id } }),
+    });
+    const lease = await res.json() as { endpoint: string; token: string };
+    const endpoint = new URL(lease.endpoint, wsBaseUrl(url));
+    endpoint.searchParams.set("token", lease.token);
+    const peer = new WebSocket(endpoint, { autoPong: sessionId !== "old" });
+    await once(peer, "open");
+    peer.send(JSON.stringify({ type: "session.ready", protocol: "reach-rpc", version: "1.0",
+      sessionId, engineId: id, workspaces: ["fixture"], methods: ["fs.read"] }));
+    await waitUntil(() => api.status().status === "ready");
+    return peer;
+  };
+  const read = (id: string, requestId: string) => engine(id).api.rpc(rpcBody(requestId, "fs.read", { workspace: "fixture", path: "a" }));
+  try {
+    const old = await open("a", "old");
+    capture.mock.restore();
+    const [pong] = retired.listeners("pong");
+    const [token] = await once(old, "ping");
+    const other = await open("b", "other");
+    const received = once(old, "message");
+    const pending = read("a", "retiring");
+    await received;
+    const closed = once(old, "close");
+    engine("a").retire();
+    assert.equal((await pending).statusCode, 503);
+    await closed;
+    await waitUntil(() => engine("a").api.status().status === "none");
+    assert.equal(retired.listenerCount("pong"), 0);
+    const replacement = await open("a", "new");
+    const requests = Promise.all([once(replacement, "message"), once(other, "message")]);
+    const replies = Promise.all([read("a", "same"), read("b", "same")]);
+    await requests;
+    const response = (source: string) => JSON.stringify({ type: "response", requestId: "same", result: { source } });
+    pong.call(retired, token);
+    retired.emit("message", Buffer.from(response("stale")), false);
+    retired.emit("close", 1006);
+    replacement.send(response("new"));
+    other.send(response("other"));
+    assert.deepEqual((await replies).map(reply => reply.payload.result), [{ source: "new" }, { source: "other" }]);
+    await Promise.all([once(replacement, "ping"), once(other, "ping")]);
+    assert.equal(engine("a").api.status().status, "ready");
+    assert.equal(engine("b").api.status().status, "ready");
+  } finally {
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+  }
+});
+
+test("only matching Pongs keep a ready socket alive and probes never reset application bounds", async () => {
+  for (const limits of [{ sessionIdleMs: 200 }, { sessionDurationMs: 200 }]) {
+    await withGateway(async url => {
+      const { socket } = await openEngineSession(url);
+      let pings = 0;
+      socket.on("ping", () => pings++);
+      const [code] = await once(socket, "close", { signal: AbortSignal.timeout(1500) });
+      assert.equal(code, 1008);
+      assert.ok(pings >= 2);
+    }, { ...limits, liveness: { intervalMs: 35, pongMs: 100 } });
+  }
+});
+
+test("readiness refresh and a stale Pong cannot extend a probe or reuse its session", async () => {
+  await withGateway(async url => {
+    const { socket, sessionId } = await openEngineSession(url, { autoPong: false });
+    const [first] = await once(socket, "ping");
+    socket.pong(first);
+    const [second] = await once(socket, "ping");
+    assert.notDeepEqual(first, second);
+    socket.pong(first);
+    socket.send(JSON.stringify({ type:"session.ready", protocol:"reach-rpc", version:"1.0",
+      engineId:"test-engine", sessionId, workspaces:["fixture"], methods:["fs.read"] }));
+    const pending = fetch(url + "/session/rpc", { method:"POST", headers:{"content-type":"application/json"},
+      body:JSON.stringify(rpcBody("stalled","fs.read",{workspace:"fixture",path:"a"})) });
+    const closed = once(socket,"close",{signal:AbortSignal.timeout(1500)});
+    assert.equal((await pending).status,503);
+    await closed;
+    await waitForStatus(url,"none");
+    const status = await (await fetch(url + "/session/status")).json() as {closureReason:string};
+    assert.equal(status.closureReason, "disconnected");
+    const next = await openEngineSession(url);
+    assert.notEqual(next.sessionId,sessionId);
+    attachMockEngine(next.socket);
+    await waitForStatus(url,"ready");
+    const read = (id: string) => fetch(url + "/session/rpc", {method:"POST", headers:{"content-type":"application/json"},
+      body:JSON.stringify(rpcBody(id,"fs.read",{workspace:"fixture",path:"a"}))});
+    assert.equal((await read("stalled")).status,409);
+    assert.equal((await read("fresh")).status,200);
+    next.socket.close();
+  }, { liveness:{intervalMs:35,pongMs:130} });
+});
+
+test("closing has a hard deadline even if the peer responds to probes", async () => {
+  await withGateway(async url => {
+    const {socket,sessionId}=await openEngineSession(url);
+    await waitForStatus(url,"ready");
+    const closed=once(socket,"close",{signal:AbortSignal.timeout(1500)});
+    await fetch(url+"/session/close",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({sessionId})});
+    await closed;
+    await waitForStatus(url,"none");
+    assert.equal(((await (await fetch(url+"/session/status")).json()) as {closureReason:string}).closureReason,"disconnected");
+  },{liveness:{intervalMs:30,pongMs:100,closeMs:90}});
+});
+
+test("shutdown retires an unresponsive upgraded connection", async () => {
+  const server=createGateway({logger:()=>{}});
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  const address=server.address();
+  assert.ok(address && typeof address!=="string");
+  const {socket}=await openEngineSession("http://127.0.0.1:"+address.port);
+  const closed=once(socket,"close",{signal:AbortSignal.timeout(1500)});
+  server.close();
+  await closed;
 });
 
 test("gateway rejects oversized HTTP bodies and closes oversized, idle, and hard-lived sessions", async () => {
