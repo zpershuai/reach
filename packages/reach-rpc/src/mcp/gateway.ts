@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { validateGatewayUrl, type DeviceConfig } from "./config.js";
 
 export interface ReadySession {
+  credentialVault?: boolean;
   sessionId?: string;
   leaseExpiresAt?: string;
   gatewayVersion?: string;
@@ -16,6 +17,7 @@ export interface SessionStatus extends ReadySession {
 }
 
 export interface GatewayClient {
+  credential?(action:string,params:unknown):Promise<Record<string,unknown>>;
   setClientLabel?(label: string): void;
   status(): Promise<SessionStatus>;
   openAndWait(): Promise<ReadySession>;
@@ -170,6 +172,11 @@ export class HttpGatewayClient implements GatewayClient {
     throw new Error(`device ${this.device.id} did not close its session`);
   }
 
+  public credential(action: string, params: unknown) {
+    if (!this.sessionId) throw new SessionReplacedError();
+    return this.post("/session/credential", { ...this.sessionBinding(), action, params });
+  }
+
   private sessionBinding(): { sessionId?: string } {
     return this.sessionId ? { sessionId: this.sessionId } : {};
   }
@@ -188,6 +195,7 @@ export class HttpGatewayClient implements GatewayClient {
     if (typeof reply.status !== "string") throw new Error("Gateway returned no session status");
     return {
       status: reply.status,
+      ...(reply.credentialVault===true?{credentialVault:true}:{}),
       methods: Array.isArray(reply.methods) ? reply.methods.filter((v): v is string => typeof v === "string") : undefined,
       workspaces: Array.isArray(reply.workspaces) ? reply.workspaces.filter((v): v is string => typeof v === "string") : undefined,
       processWorkspaces: Array.isArray(reply.processWorkspaces) ? reply.processWorkspaces.filter((v): v is string => typeof v === "string") : undefined,

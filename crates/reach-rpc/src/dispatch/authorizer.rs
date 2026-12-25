@@ -26,6 +26,9 @@ pub fn authorize(
     descriptor: &ToolDescriptor,
     permission: Option<&Permission>,
 ) -> Result<AuthorizationContext, ToolError> {
+    if descriptor.access == crate::dispatch::AccessClass::Credential {
+        return Err(ToolError::permission_denied());
+    }
     let write_claimed = permission.is_some_and(|permission| !permission.grant_id.is_empty());
     if descriptor.access != crate::dispatch::AccessClass::Read && !write_claimed {
         return Err(ToolError::permission_denied());
@@ -62,6 +65,7 @@ mod tests {
             AccessClass::Write,
             AccessClass::Execute,
             AccessClass::ProcessControl,
+            AccessClass::Credential,
         ] {
             let mut descriptor = ToolDescriptor::read("fixture");
             descriptor.access = access;
@@ -77,6 +81,7 @@ mod tests {
                                 AccessClass::Write => kind.is_none(),
                                 AccessClass::Execute => kind == Some("execute"),
                                 AccessClass::ProcessControl => kind == Some("control"),
+                                AccessClass::Credential => false,
                                 AccessClass::Read => true,
                             });
                     let result = authorize(&descriptor, permission.as_ref());
@@ -113,4 +118,39 @@ mod tests {
         assert!(authorized.write_claimed);
         assert!(authorize(&read, None).is_ok());
     }
+}
+
+pub(super) fn authorize_credential(
+    tool: &dyn crate::Tool,
+    invocation: &crate::dispatch::CanonicalInvocation,
+    permission: Option<&Permission>,
+    session: &str,
+    lease: i64,
+    now: i64,
+) -> Result<crate::credential::Command, ToolError> {
+    if permission.is_some() || invocation.compat_wrapped || now >= lease {
+        return Err(ToolError::permission_denied());
+    }
+    let cmd: crate::credential::Command = serde_json::from_value(invocation.params.clone())
+        .map_err(|_| ToolError::invalid_params())?;
+    if !cmd.valid(&invocation.method) {
+        return Err(ToolError::invalid_params());
+    }
+    if cmd.scope.session_id != session || !tool.verify_credential(&cmd) {
+        return Err(ToolError::permission_denied());
+    }
+    if matches!(
+        invocation.method.as_str(),
+        "credential.prepare" | "credential.deposit" | "credential.invoke"
+    ) {
+        let until = if cmd.scope.mode == "pending" {
+            cmd.scope.expires_at
+        } else {
+            cmd.scope.use_until
+        };
+        if until <= now.max(0) as u64 || until > lease.max(0) as u64 {
+            return Err(ToolError::permission_denied());
+        }
+    }
+    Ok(cmd)
 }

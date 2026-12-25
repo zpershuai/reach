@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Reach private login",
+  "version": "1.0.0",
+  "minimum_chrome_version": "109",
+  "key": "{{PUBLIC_SPKI}}",
+  "permissions": [
+    "nativeMessaging",
+    "webNavigation",
+    "webRequest",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://login.example.test/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://login.example.test/",
+        "https://login.example.test/session"
+      ],
+      "js": [
+        "form.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

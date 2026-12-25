@@ -214,6 +214,7 @@ export function ClientsView({
         <div className="note">{t("overview.labelsNote")}</div>
       </section>
       <AccessClients
+        vault={snapshot.gateway.credentialVault}
         engines={snapshot.engines}
         sensitive={sensitive}
         revision={accessRevision(snapshot.activity)}

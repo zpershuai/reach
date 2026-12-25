@@ -17,6 +17,8 @@ export interface EngineStatus extends Omit<SessionStatus, "engineVersion"> {
 }
 
 export interface EngineApi {
+  credentials?: import("../credential-coordinator.js").CredentialAccess;
+  forwardCredential?(sessionId:string,method:import("../credential-contract.js").CredentialMethod,params:unknown):Promise<unknown>;
   /** Check cached HTTP skill tools before opening a session on a sleeping device. */
   authorizeSkill?(method: string, params: Record<string, unknown>, caller: CallerContext): boolean;
   status(): EngineStatus;

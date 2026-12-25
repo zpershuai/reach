@@ -33,6 +33,9 @@ test("admin reset-password restores a locked-out account without printing secret
     assert.equal(store.db.prepare("SELECT password_hash FROM users WHERE username='admin'").get()!.password_hash, before.get("admin"), "failed runs change nothing");
     store.close();
 
+    const isolated = run(["reset-password", "admin"], "a replacement password\n", { REACH_DATA_DIR: directory, REACH_ENV: "pre" });
+    assert.notEqual(isolated.status, 0);
+    assert.match(isolated.stderr, /no console account named/);
     const reset = run(["reset-password", "ADMIN"], "a replacement password\n", { REACH_DATA_DIR: directory });
     assert.equal(reset.status, 0, reset.stderr);
     assert.ok(!`${reset.stdout}${reset.stderr}`.includes("a replacement password"));

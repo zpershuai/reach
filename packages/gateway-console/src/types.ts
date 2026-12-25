@@ -97,6 +97,7 @@ export interface Snapshot {
   clients: Client[];
   activity: Activity[];
   gateway: {
+    credentialVault?: boolean;
     version: string;
     mcpVersion: string;
     publicOrigin: string;

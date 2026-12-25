@@ -164,6 +164,10 @@ export class SessionRpcForwarder {
     } catch {
       return { statusCode: 200, payload: { type: "error", requestId: envelope.requestId, error: { code: "INVALID_PARAMS" } } };
     }
+    if (invocation.method.startsWith("credential.")) {
+      denied("policy", "PERMISSION_DENIED");
+      return { statusCode: 200, payload: { type: "error", requestId: envelope.requestId, error: { code: "PERMISSION_DENIED" } } };
+    }
     let processKind: "execute" | "control" | undefined;
     if (invocation.method.startsWith("process.")) {
       const schema = processSchemas[invocation.method];

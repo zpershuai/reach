@@ -19,6 +19,7 @@ pub enum AccessClass {
     Write,
     Execute,
     ProcessControl,
+    Credential,
 }
 
 impl AccessClass {
@@ -92,6 +93,9 @@ impl ToolError {
 /// Authorizer after verifying a write-class invocation's permission claim;
 /// Tools trust this context rather than the raw request payload.
 pub struct InvocationContext<'a> {
+    #[cfg(target_os = "linux")]
+    pub vault_socket: Option<&'a mut Option<std::os::unix::net::UnixStream>>,
+    pub credential: Option<crate::credential::Command>,
     pub params: &'a Value,
     pub processes: &'a mut crate::process::ProcessManager,
     pub access: AccessClass,
@@ -118,6 +122,9 @@ impl InvocationContext<'_> {
 
 /// A registered Tool handler.
 pub trait Tool: Send + Sync {
+    fn verify_credential(&self, _command: &crate::credential::Command) -> bool {
+        false
+    }
     fn descriptor(&self) -> &ToolDescriptor;
     fn execute(&self, context: &mut InvocationContext<'_>) -> Result<Value, ToolError>;
 }
@@ -141,6 +148,12 @@ impl ToolRegistry {
 
     pub fn methods(&self) -> Vec<String> {
         let mut methods: Vec<String> = self.tools.keys().cloned().collect();
+        if !crate::credential::METHODS
+            .iter()
+            .all(|name| self.tools.contains_key(*name))
+        {
+            methods.retain(|name| !name.starts_with("credential."));
+        }
         methods.sort();
         methods
     }

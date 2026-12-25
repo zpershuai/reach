@@ -1,0 +1,347 @@
+import { createHash, randomBytes, type KeyObject } from "node:crypto";
+import { z } from "zod";
+import type { Assignment, CredentialPolicy } from "./console-api/credential-policy.js";
+import type { CallerContext, GatewayEvents } from "./console-api/events.js";
+import {
+  credentialCommand,
+  credentialResult,
+  requestFields,
+  actionSchemas,
+  type Action,
+  token,
+  envelope,
+  type CredentialMethod,
+  type Scope,
+  type Receipt,
+} from "./credential-contract.js";
+import { binding, signCommand } from "./credential-signing.js";
+
+export type PublicResult = Record<string, unknown>;
+export interface CredentialRoute {
+  principalId: string;
+  engineId: string;
+  sessionId: string;
+  policyRevision: number;
+  lease: number;
+  caller: CallerContext;
+  current(): boolean;
+  forward(method: CredentialMethod, params: unknown): Promise<unknown>;
+}
+export interface CredentialAccess {
+  allowed(params: unknown, caller: CallerContext): boolean;
+  call(action: Action, params: unknown, caller: CallerContext): Promise<PublicResult>;
+}
+type Phase = "preparing" | "requested" | "depositing" | "denied" | "invoking" | "cancelling" | Receipt["state"];
+interface Entry {
+  assignment: Assignment;
+  route: CredentialRoute;
+  scope: Scope;
+  phase: Phase;
+  locator: string;
+  recipient: string;
+  canSave?: boolean;
+  record?: string;
+  review?: { revision: string; scope: Scope };
+  handle?: string;
+  invoked: boolean;
+  receipt?: Receipt;
+  removedAt: number;
+}
+const random = () => randomBytes(32).toString("hex");
+const unavailable = () => ({ error: "CREDENTIAL_UNAVAILABLE" });
+const missing = () => ({ error: "CREDENTIAL_NOT_FOUND" });
+const terminal = new Set<Phase>(["consumed", "denied", "expired", "cancelled"]);
+const useScope = (e: Entry) => e.scope.useUntil || e.scope.expiresAt;
+
+export class CredentialCoordinator {
+  private entries = new Map<string, Entry>();
+  private starts = new Map<string, number[]>();
+  private timer: NodeJS.Timeout;
+  constructor(
+    readonly policy: CredentialPolicy,
+    private key: KeyObject,
+    private origin: string,
+    private now = Date.now,
+    private events?: GatewayEvents,
+  ) {
+    this.timer = setInterval(() => this.sweep(), 1000);
+    this.timer.unref();
+  }
+  close() {
+    clearInterval(this.timer);
+    this.entries.clear();
+    this.starts.clear();
+  }
+  allowed(principalId: string, engineId: string, params: unknown) {
+    const parsed = requestFields.safeParse(params);
+    return parsed.success && !!this.policy.find({ principalId, engineId, ...parsed.data });
+  }
+  visible(principalId: string, engineId?: string) {
+    return this.policy
+      .list()
+      .some(
+        (a) => a.principalId === principalId && (!engineId || a.engineId === engineId) && !!this.policy.find(a),
+      );
+  }
+  private current(e: Entry) {
+    return (
+      this.entries.get(e.scope.authorizationId) === e &&
+      e.route.current() &&
+      this.policy.find(e.assignment)?.id === e.assignment.id
+    );
+  }
+  private sweep() {
+    this.invalidate();
+    for (const [id, times] of this.starts)
+      if (times[times.length - 1] <= this.now() - 60000) this.starts.delete(id);
+    for (const [id, e] of this.entries) {
+      if (this.now() >= e.removedAt) {
+        this.entries.delete(id);
+        continue;
+      }
+      if (!terminal.has(e.phase) && this.now() >= useScope(e) + (e.phase === "claimed" ? 30000 : 0)) {
+        e.handle = undefined;
+        e.phase = e.invoked ? "unknown" : "expired";
+      }
+    }
+  }
+  invalidate() {
+    for (const [id, e] of this.entries)
+      if (!this.current(e)) {
+        this.entries.delete(id);
+        if (!terminal.has(e.phase) && e.route.current()) void this.send(e, "credential.revoke").catch(() => {});
+      }
+  }
+  private revoke(e: Entry) {
+    if (e.route.current()) void this.send(e, "credential.revoke").catch(() => {});
+  }
+  private async send(e: Entry, method: CredentialMethod, payload = "") {
+    const scope = e.scope.mode === "pending" ? { ...e.scope, challenge: "" } : e.scope;
+    if (method !== "credential.revoke" && !this.current(e)) throw new Error("PERMISSION_DENIED");
+    const command = credentialCommand(method).parse(signCommand(this.key, method, scope, payload));
+    const result = await e.route.forward(method, command);
+    return credentialResult(method, e.scope.authorizationId, result);
+  }
+  private pending(locator: string, actor: number) {
+    this.sweep();
+    return [...this.entries.values()].find(
+      (e) => e.locator === locator && e.scope.approverId === actor && e.phase === "requested",
+    );
+  }
+  review(input: unknown, actor: number) {
+    const { locator, mode } = z
+      .object({ locator: token, mode: z.enum(["once", "save", "reuse"]).default("once") })
+      .strict()
+      .parse(input);
+    const e = this.pending(locator, actor);
+    if (!e || (mode === "save" && !e.canSave) || (mode === "reuse" && !e.record)) return;
+    const scope: Scope = {
+      ...e.scope,
+      mode,
+      retainUntil: mode === "save" ? this.now() + 3600000 : 0,
+      useUntil: Math.min(this.now() + 55000, e.scope.expiresAt),
+    };
+    const revision = random();
+    e.review = { revision, scope };
+    return {
+      revision,
+      scope,
+      canSave: e.canSave,
+      canReuse: !!e.record,
+      recipient: e.recipient,
+      context: binding(scope),
+    };
+  }
+  async decide(input: unknown, actor: number) {
+    const decision = z
+      .discriminatedUnion("action", [
+        z.object({ locator: token, revision: token, action: z.literal("deny") }).strict(),
+        z
+          .object({ locator: token, revision: token, action: z.literal("approve"), payload: envelope.optional() })
+          .strict(),
+      ])
+      .parse(input);
+    const e = this.pending(decision.locator, actor);
+    if (!e || e.review?.revision !== decision.revision || this.now() >= e.review.scope.useUntil) return;
+    const { scope } = e.review;
+    if (
+      decision.action === "approve" &&
+      (scope.mode === "reuse" ? decision.payload !== undefined : !decision.payload)
+    )
+      return;
+    e.review = undefined;
+    if (decision.action === "deny") {
+      e.phase = "denied";
+      await this.send(e, "credential.revoke").catch(() => {});
+      return { state: "denied" };
+    }
+    e.scope = scope;
+    e.phase = "depositing";
+    try {
+      await this.send(e, "credential.deposit", scope.mode === "reuse" ? e.record : decision.payload);
+      if (!this.current(e) || e.phase !== "depositing" || this.now() >= scope.useUntil) throw new Error();
+      e.phase = "granted";
+      e.handle = random();
+      return { state: "granted" };
+    } catch {
+      if (e.phase === "depositing") e.phase = "unknown";
+      if (!["cancelled", "cancelling"].includes(e.phase)) this.revoke(e);
+      return { state: "unknown" };
+    }
+  }
+  private view(e: Entry): PublicResult {
+    const { phase, scope } = e;
+    return {
+      authorizationId: scope.authorizationId,
+      state: phase,
+      expiresAt: useScope(e),
+      ...(phase === "granted" && e.handle ? { handle: e.handle } : {}),
+      ...(e.receipt ? { outcome: e.receipt.outcome, retention: e.receipt.retention } : {}),
+    };
+  }
+  private async begin(route: CredentialRoute, params: z.infer<typeof requestFields>): Promise<PublicResult> {
+    const { engineId, principalId, policyRevision, sessionId } = route;
+    const assignment = this.policy.find({ ...params, principalId, engineId });
+    if (!assignment || !route.current()) return { error: "PERMISSION_DENIED" };
+    const times = (this.starts.get(principalId) ?? []).filter((t) => t > this.now() - 60000);
+    const all = [...this.entries.values()];
+    const active = all.filter((e) => !terminal.has(e.phase));
+    if (
+      active.length >= 256 ||
+      active.filter((e) => e.route.principalId === principalId).length >= 8 ||
+      times.length >= 32 ||
+      (!this.starts.has(principalId) && this.starts.size >= 1024)
+    )
+      return { error: "CREDENTIAL_LIMIT" };
+    this.starts.set(principalId, [...times, this.now()]);
+    const completed = all.filter((e) => terminal.has(e.phase));
+    for (const [entries, limit] of [
+      [completed.filter((e) => e.route.principalId === principalId), 32],
+      [completed, 256],
+    ] as const) {
+      for (const old of entries.slice(0, Math.max(0, entries.length - limit + 1)))
+        this.entries.delete(old.scope.authorizationId);
+    }
+    const { revision, keyId, approverId } = assignment;
+    const expiresAt = Math.min(route.lease, this.now() + 300000);
+    if (!(expiresAt > this.now())) return unavailable();
+    const scope: Scope = {
+      engineId,
+      principalId,
+      policyRevision,
+      sessionId,
+      ...params,
+      revision,
+      keyId,
+      approverId,
+      authorizationId: random(),
+      expiresAt,
+      mode: "pending",
+      challenge: "",
+      useUntil: 0,
+      retainUntil: 0,
+    };
+    const e: Entry = {
+      assignment,
+      route,
+      scope,
+      phase: "preparing",
+      locator: random(),
+      recipient: "",
+      invoked: false,
+      removedAt: expiresAt + 300000,
+    };
+    this.entries.set(scope.authorizationId, e);
+    try {
+      const probe = await this.send(e, "credential.prepare");
+      if (!("epoch" in probe) || this.now() >= expiresAt) throw new Error();
+      const prep = await this.send(e, "credential.prepare", probe.epoch);
+      if (
+        !("recipient" in prep) ||
+        !this.current(e) ||
+        this.now() >= expiresAt ||
+        createHash("sha256").update(Buffer.from(prep.recipient, "hex")).digest("hex") !== keyId
+      )
+        throw new Error();
+      e.canSave = prep.canSave;
+      e.record = prep.record;
+      e.recipient = prep.recipient;
+      e.scope = { ...scope, challenge: prep.challenge };
+      e.phase = "requested";
+      return { ...this.view(e), approvalUrl: this.origin + "/console/#vault/" + e.locator };
+    } catch {
+      this.entries.delete(scope.authorizationId);
+      this.revoke(e);
+      return unavailable();
+    }
+  }
+  async call(route: CredentialRoute, action: Action, input: unknown): Promise<PublicResult> {
+    const start = this.now();
+    const fields = {
+      requestId: random(),
+      engineId: route.engineId,
+      caller: route.caller,
+      method: "credential." + action,
+      methodClass: "control" as const,
+    };
+    this.events?.emit("rpc.started", fields);
+    const result: PublicResult = await this.execute(route, action, input).catch(unavailable);
+    const denied = "error" in result && result.error === "PERMISSION_DENIED";
+    const failed = "error" in result || result.state === "unknown" || result.outcome === "failure";
+    this.events?.emit(denied ? "rpc.denied" : "rpc.finished", {
+      ...fields,
+      stage: denied ? "policy" : "route",
+      code: typeof result.error === "string" ? result.error : undefined,
+      outcome: denied ? "denied" : failed ? "error" : "ok",
+      latencyMs: Math.max(0, this.now() - start),
+    });
+    return result;
+  }
+  private async execute(route: CredentialRoute, action: Action, input: unknown): Promise<PublicResult> {
+    this.sweep();
+    const parsed = actionSchemas[action].safeParse(input);
+    if (!parsed.success) return { error: "INVALID_PARAMS" };
+    if ("consumerId" in parsed.data) return this.begin(route, parsed.data);
+    const e = this.entries.get(parsed.data.authorizationId);
+    if (
+      !e ||
+      e.route.principalId !== route.principalId ||
+      e.route.engineId !== route.engineId ||
+      e.route.sessionId !== route.sessionId ||
+      e.route.policyRevision !== route.policyRevision ||
+      !route.current()
+    )
+      return missing();
+    if (action === "invoke") {
+      if (e.phase !== "granted" || !("handle" in parsed.data) || parsed.data.handle !== e.handle)
+        return { error: "PERMISSION_DENIED" };
+      e.invoked = true;
+      e.handle = undefined;
+      e.phase = "invoking";
+    } else if (action === "cancel") {
+      if (terminal.has(e.phase) || e.phase === "claimed" || e.phase === "cancelling") return this.view(e);
+      e.handle = undefined;
+      e.phase = "cancelling";
+    } else if (!e.invoked || terminal.has(e.phase) || e.phase === "cancelling") return this.view(e);
+    const before = e.phase;
+    try {
+      const r = await this.send(
+        e,
+        action === "invoke"
+          ? "credential.invoke"
+          : action === "cancel"
+            ? "credential.revoke"
+            : "credential.status",
+      );
+      if (!this.current(e)) return missing();
+      if (!("state" in r)) throw new Error();
+      if (e.phase === before) {
+        e.phase = r.state === "granted" ? "invoking" : r.state;
+        if (r.state === "consumed") e.receipt = r;
+      }
+    } catch {
+      if (e.phase === before) e.phase = "unknown";
+    }
+    return this.view(e);
+  }
+}

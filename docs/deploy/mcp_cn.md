@@ -240,3 +240,24 @@ HTTP `session_close` 保留 `closedDeviceId`，并返回 `closed` / `owned`：�
 ## 设备技能
 
 HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 device_status 后重新列举。选择一条摘要，将 source、name、revision 和相同的 deviceId 传给 `get_skill`。读取 references 中列出的文件时，带上这些字段与 path 调用 `read_skill_file`。版本冲突时重新列举，撤权后缓存调用无法读取正文。stdio 使用 `skill.list`、`skill.get` 和 `skill.read_file`，先通过 list_workspaces 选择设备。静态模式每次带 deviceId，动态模式使用当前选择。技能说明不提供写入或执行权限。
+
+## 私密凭据审批
+
+构建 RPC 包后使用 `node packages/reach-rpc/dist/mcp/stdio.js` 启动 Gateway 内置 stdio 服务。它与独立 Connector 使用相同的私有 REACH_MCP_DEVICES_FILE 配置。独立发行包保留原有工具列表。
+
+只有获得明确授权的客户端主体才能看到这些工具。下文使用 HTTP 名称。内置 stdio 先选择设备，再使用点号名称，例如 `credential.request`。动态模式省略 deviceId。全程使用同一个会话。
+
+1. 调用 `credential_request({deviceId:"engine-a",consumerId:"synthetic",operation:"login",target:"https://login.example.test/"})`。设备连接中时，等待兼容设备就绪。返回 authorizationId、state、expiresAt 和 approvalUrl。私下将 HTTPS 链接交给指定审批人，并独立核对控制台来源。不要在聊天里索取密码，也不要将密码写入工具参数。
+2. 调用 `credential_status({deviceId:"engine-a",authorizationId})`。只有 granted 响应包含 handle。日志里不要记录链接、ID 和句柄。
+3. 仅调用一次 `credential_invoke({deviceId:"engine-a",authorizationId,handle})`。轮询状态获取回执。领取后仍需确认登录结果。分别查看 outcome 和 retention。
+4. 调用 `credential_cancel({deviceId:"engine-a",authorizationId})` 撤回尚未使用的授权。只有 cancelled 表示确认取消。已领取的操作仍可能完成。超时或返回 unknown 时查询状态，并独立核实目标端结果。禁止自动重试调用。更换会话后需要重新审批。
+
+### 运维和审批检查清单
+
+按 [Linux 注册步骤](../reference/protocol.md#credential-vault) 配置，阅读[信任边界](../../SECURITY.md#credential-vault-trust-boundary)。Gateway 需开启认证并使用 HTTPS 控制台公共来源。使用 Gateway 服务账号在工作区外执行 `(umask 077 && openssl genpkey -algorithm Ed25519 -out "$KEY_FILE")` 生成独立签名密钥，将 REACH_VAULT_SIGNING_KEY_FILE 指向该文件。设备端固定原始 32 字节 Ed25519 公钥的小写十六进制值。不要把私钥部署到设备。
+
+在控制台客户端设置里指定主体、设备、已注册适配器、程序摘要、接收方指纹、操作、目标和审批人。直接和设备管理员核对两项摘要。指定管理员用可信浏览器打开链接并登录。先完成控制台身份复验，再核对页面上的全部字段。拒绝陌生请求。单次使用时只在此审批页输入应用密码，并在截止前批准。直接关闭页面会保留待审批状态。若页面过期而申请仍在等待，可以重新打开原链接。新页面会使旧表单失效。
+
+在临时 Linux 环境运行 `bash scripts/test-credential-linux.sh` 演练。测试使用断网容器内的回环连接、独立服务身份和合成值，检查拒绝、单次批准、重放拒绝和 retention 为 none 的回执。测试环境之外应验证 HTTPS。
+
+隔离存储可用时，审批人可主动选择保存一小时，或批准使用一次已匹配的凭据。每次使用都需要重新申请并审批。先保存再登录，存储失败会阻止登录。要撤销已存凭据，请执行[本地移除步骤](../reference/protocol.md#private-retention-on-linux)。仅取消请求会保留已存凭据。

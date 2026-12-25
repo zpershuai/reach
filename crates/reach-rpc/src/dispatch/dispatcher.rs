@@ -97,8 +97,30 @@ impl SessionDispatcher {
             .get(&invocation.method)
             .ok_or_else(|| INVALID_PARAMS.to_owned())?;
         // 7. Authorization boundary.
-        let auth = authorize(tool.descriptor(), envelope.permission.as_ref())
+        let (auth, credential) = if tool.descriptor().access == crate::AccessClass::Credential {
+            let cmd = super::authorizer::authorize_credential(
+                tool.as_ref(),
+                &invocation,
+                envelope.permission.as_ref(),
+                &self.session_id,
+                session.lease_expires_at_ms,
+                now_ms,
+            )
             .map_err(|error| error.code)?;
+            (
+                crate::AuthorizationContext {
+                    access: crate::AccessClass::Credential,
+                    write_claimed: false,
+                },
+                Some(cmd),
+            )
+        } else {
+            (
+                authorize(tool.descriptor(), envelope.permission.as_ref())
+                    .map_err(|error| error.code)?,
+                None,
+            )
+        };
         let budget = budget.min(
             tool.descriptor()
                 .default_deadline
@@ -111,6 +133,9 @@ impl SessionDispatcher {
         }
         // 8. Serial execution with an authorized invocation context.
         let mut context = InvocationContext {
+            #[cfg(target_os = "linux")]
+            vault_socket: credential.is_some().then_some(&mut session.vault_socket),
+            credential,
             params: &invocation.params,
             processes: &mut session.processes,
             access: auth.access,

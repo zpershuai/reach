@@ -46,7 +46,8 @@ export class ClientAuthorization {
 
   constructor(private readonly access: ClientAccess | undefined, private readonly controllerToken: string | undefined,
     private readonly oauth: ((authorization: string | undefined) => { id: string } | undefined) | undefined,
-    private readonly events?: GatewayEvents, private readonly logger: (message: string) => void = console.error) {
+    private readonly events?: GatewayEvents, private readonly logger: (message: string) => void = console.error,
+    private readonly vault?: import("./credential-coordinator.js").CredentialCoordinator) {
     this.cleanupTimer = setInterval(() => this.retryCleanup(), 500);
     this.cleanupTimer.unref();
   }
@@ -124,6 +125,7 @@ export class ClientAuthorization {
   }
 
   canMethod(principalId: string, method: string): boolean {
+    if (method.startsWith("credential.")) return !!this.vault?.visible(principalId);
     const operation = operationClass(method);
     const policy = this.policy(principalId);
     if (isSkill(method)) return policy.global || !!this.access?.hasSkill(principalId);
@@ -206,10 +208,12 @@ export class ClientAuthorization {
     const own = bound?.api === api && bound.principalId === principalId && bound.sessionId === status.sessionId;
     const { sessionId, leaseExpiresAt, endpoint, ownerLabel: _label, ...rest } = status;
     return { ...rest,
+      ...(own && status.methods?.includes("credential.prepare") && this.vault?.visible(principalId,engineId) ? {credentialVault:true} : {}),
       ...(own ? { sessionId, leaseExpiresAt, endpoint, ownerLabel: status.ownerLabel } : {}),
       workspaces: status.workspaces?.filter(workspaceAllowed),
       processWorkspaces: status.processWorkspaces?.filter(workspace => policy.global || permits(policy.permissions, engineId, workspace, "process.run")),
       methods: status.methods?.filter(method => {
+        if (method.startsWith("credential.")) return false;
         if (policy.global) return true;
         if (isSkill(method)) return !!this.access?.hasSkill(principalId, engineId);
         const operation = operationClass(method);
@@ -244,6 +248,60 @@ export class ClientAuthorization {
       });
     };
     return {
+      credentials: this.vault && {
+        allowed: (params, caller) => {
+          requireVisible();
+          const allowed = this.vault!.allowed(principalId, engineId, params);
+          if (!allowed)
+            this.events?.emit("rpc.denied", {
+              engineId,
+              method: "credential.request",
+              methodClass: "control",
+              caller: { ...caller, principalId },
+              stage: "policy",
+              outcome: "denied",
+              code: "PERMISSION_DENIED",
+            });
+          return allowed;
+        },
+        call: async (action, params, caller) => {
+          const principal = requireVisible();
+          const bound = this.requireOwned(engineId, api, principalId);
+          const sessionId = bound.sessionId;
+          // Each ingress still authenticates its bearer. A pending approval belongs
+          // to the stable OAuth principal and policy, not a rotating access token.
+          const authorized = () => {
+            if (principal.kind !== "oauth") return this.valid(principal);
+            try {
+              const client = this.access?.get(principalId);
+              return !this.closed && client?.revokedAt === null && client.policyRevision === principal.revision;
+            } catch {
+              return false;
+            }
+          };
+          const current = () =>
+            authorized() &&
+            this.binding(engineId, api) === bound &&
+            !bound.retiring &&
+            api.status().status === "ready" &&
+            api.status().sessionId === sessionId;
+          if (!current() || !api.forwardCredential) return { error: "CREDENTIAL_UNAVAILABLE" };
+          return this.vault!.call(
+            {
+              principalId,
+              engineId,
+              sessionId,
+              policyRevision: principal.revision,
+              current,
+              caller: { ...caller, principalId },
+              lease: Date.parse(api.status().leaseExpiresAt ?? ""),
+              forward: (method, payload) => api.forwardCredential!(sessionId, method, payload),
+            },
+            action,
+            params,
+          );
+        },
+      },
       authorizeSkill: (method, params, caller) => {
         requireVisible();
         if (!isSkill(method)) return false;
@@ -297,6 +355,7 @@ export class ClientAuthorization {
           try { invocation = canonicalizeInvocation(body.method, body.params as Record<string, unknown>); }
           catch { return rpcError(body, "INVALID_PARAMS"); }
           const { method, params } = invocation;
+          if (method.startsWith("credential.")) return rpcError(body,"PERMISSION_DENIED");
           if (isSkill(method)) {
             const checked = skillParams[method].safeParse(params);
             if (!checked.success) return rpcError(body, "INVALID_PARAMS");

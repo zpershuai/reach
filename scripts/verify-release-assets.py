@@ -85,7 +85,11 @@ def gateway(directory, version, node_version=None):
     expected_node = node_version or json.loads((ROOT / 'scripts/node-runtime.json').read_text())['version'].removeprefix('v')
     if node is None or node['version'].removeprefix('v') != expected_node:
         raise ValueError('Node notice version differs')
-    for name in ['react', 'react-dom', 'scheduler', 'qrcode-generator', 'three', 'vite', '@vitejs/plugin-react', 'ws', 'zod']:
+    dependencies = ['react', 'react-dom', 'scheduler', 'qrcode-generator', 'three', 'vite', '@vitejs/plugin-react', 'ws', 'zod']
+    # Earlier Gateway downloads predate browser-side credential encryption.
+    if tuple(map(int, version.split('.'))) >= (0, 11, 0):
+        dependencies.extend(['@hpke/common', '@hpke/core'])
+    for name in dependencies:
         if not any(item['name'] == name and item.get('license') for item in inventory) or not any(path.startswith('LICENSES/npm/' + name.replace('/', '--') + '/') for path in legal):
             raise ValueError('Missing npm dependency notice')
 

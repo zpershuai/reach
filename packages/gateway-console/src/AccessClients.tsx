@@ -1,3 +1,4 @@
+import { VaultAssignments } from "./VaultAssignments";
 import { ClientSkills } from "./Skills";
 import { useT, i18n } from "./i18n";
 import { useEffect, useId, useState } from "react";
@@ -76,10 +77,12 @@ export function accessRevision(activity: Activity[]): number {
 }
 
 export function AccessClients({
+  vault,
   engines,
   sensitive,
   revision = 0,
 }: {
+  vault?: boolean;
   engines: Engine[];
   sensitive: SensitiveAction;
   revision?: number;
@@ -166,6 +169,7 @@ export function AccessClients({
         )}
       </div>
       <div className="note">{t("clients.identityNote")}</div>
+      {vault && isAdmin && <VaultAssignments clients={clients} engines={engines} sensitive={sensitive} />}
       {Boolean(error) && (
         <div className="notice err" role="alert">
           {errorText(error, t)}

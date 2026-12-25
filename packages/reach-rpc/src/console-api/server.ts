@@ -51,6 +51,8 @@ export class ConsoleServer {
     private readonly access: ClientAccess,
     private readonly heartbeatInterval: number, private readonly updateEnabled: boolean,
     private readonly now = Date.now,
+    private readonly credentials?: import("./credential-policy.js").CredentialPolicy,
+    private readonly vault?: import("../credential-coordinator.js").CredentialCoordinator,
   ) { this.accounts = new AccountRoutes(auth, now); }
 
   private readonly accounts: AccountRoutes;
@@ -107,7 +109,7 @@ export class ConsoleServer {
       warningDetails.push({ code: "ADMIN_WITHOUT_TOTP", message: "An enabled administrator account has no authenticator; enable TOTP in Settings > Account." });
     }
     return { ts: now, eventId: this.events.replay(0).at(-1)?.id ?? 0, clients, engines, settings: this.settings(), activity: this.activity.query({ limit: 100 }).rows,
-      gateway: { version: GATEWAY_VERSION, mcpVersion: MCP_VERSION, publicOrigin: this.config.publicOrigin, updateEnabled: this.updateEnabled, heartbeatInterval: this.heartbeatInterval, warnings: warningDetails.map(warning => warning.message), warningDetails },
+      gateway: { ...(this.credentials ? { credentialVault: true } : {}), version: GATEWAY_VERSION, mcpVersion: MCP_VERSION, publicOrigin: this.config.publicOrigin, updateEnabled: this.updateEnabled, heartbeatInterval: this.heartbeatInterval, warnings: warningDetails.map(warning => warning.message), warningDetails },
       kpis: { clients: clients.length, registeredEngines: engines.length, onlineEngines: engines.filter(engine => engine.online).length,
         activeMcpSessions: this.mcp.clients().reduce((sum, client) => sum + client.activeSessions, 0), requestsPerMinute: Number(requests.n),
         errorRate5m: Number(errorRate.n) ? Number(errorRate.errors) / Number(errorRate.n) : 0, policyDenialsToday: Number(denials.n) } };
@@ -119,12 +121,12 @@ export class ConsoleServer {
     response.setHeader("cache-control", "no-store");
     try {
       const mutation = !["GET", "HEAD"].includes(request.method ?? "");
-      const recent = request.method === "DELETE" && path.startsWith("engines/")
+      const recent = mutation && path.startsWith("vault/") || request.method === "DELETE" && path.startsWith("engines/")
         || request.method === "POST" && (path === "engines" || /^engines\/[^/]+\/rotate$/.test(path) || /^clients\/[^/]+\/disconnect$/.test(path)) || request.method === "DELETE" && path.startsWith("oauth/")
         || mutation && (path.startsWith("skills/") || path === "access-clients" || path.startsWith("access-clients/"))
         || accountRouteNeedsRecent(path, request.method ?? "");
       // Deny by default: every mutation, and user management even when reading, needs the admin role.
-      const adminOnly = mutation && !isSelfServiceRoute(path) || path === "skills/body" || path === "users" || path.startsWith("users/");
+      const adminOnly = path.startsWith("vault/") || mutation && !isSelfServiceRoute(path) || path === "skills/body" || path === "users" || path.startsWith("users/");
       const authorize = () => this.auth.require(request, mutation, recent, adminOnly ? "admin" : "any");
       const session = authorize();
       const actor: SessionUser = session.user;
@@ -135,8 +137,45 @@ export class ConsoleServer {
         authorize();
         return value;
       };
-      if (await this.accounts.handle(path, request, response, session, authorize)) return;
+      if (await this.accounts.handle(path, request, response, session, authorize)) {
+        if (this.vault && mutation && path.startsWith("users/")) {
+          this.vault.invalidate();
+          this.mcp.notifyToolsChanged();
+        }
+        return;
+      }
       const method = request.method;
+      if (this.vault && method === "POST" && (path === "vault/lookup" || path === "vault/decision")) {
+        const body = await readBody();
+        const result = path === "vault/lookup" ? this.vault.review(body, actor.id) : await this.vault.decide(body, actor.id);
+        if (!result) {
+          act("vault.rejected");
+          sendJson(response, 404, { code: "CREDENTIAL_NOT_FOUND" });
+          return;
+        }
+        if ("state" in result) act("vault." + result.state);
+        sendJson(response, 200, result);
+        return;
+      }
+      if (this.credentials && path === "vault/assignments") {
+        if (method === "GET") {
+          const approvers = this.store.db
+            .prepare("SELECT id,username FROM users WHERE role='admin' AND disabled=0 ORDER BY username")
+            .all();
+          sendJson(response, 200, { assignments: this.credentials.list(), approvers });
+          return;
+        }
+        if (method === "POST" || method === "DELETE") {
+          const body = await readBody();
+          if (method === "POST") this.credentials.assign(body);
+          else this.credentials.remove(z.object({ id: z.number().int().positive().safe() }).strict().parse(body).id);
+          this.vault?.invalidate();
+          act(method === "POST" ? "vault.assign" : "vault.remove");
+          this.mcp.notifyToolsChanged();
+          sendJson(response, 200, { ok: true });
+          return;
+        }
+      }
       if (path === "skills" || path.startsWith("skills/")) {
         authorize();
         const skills = this.access.skills;
@@ -220,7 +259,10 @@ export class ConsoleServer {
           const token = this.registry.rotate(id); act(`engine.rotate:${id}`); sendJson(response, 200, { token }); return;
         }
         if (method === "DELETE" && !engineRoute[2]) {
-          this.registry.remove(id); act(`engine.remove:${id}`); sendJson(response, 200, { removed: id }); return;
+          this.registry.remove(id);
+          this.vault?.invalidate();
+          this.mcp.notifyToolsChanged();
+          act(`engine.remove:${id}`); sendJson(response, 200, { removed: id }); return;
         }
       }
       if (method === "GET" && path === "clients") { sendJson(response, 200, { clients: this.clients() }); return; }

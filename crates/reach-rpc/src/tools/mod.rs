@@ -112,6 +112,9 @@ mod tests {
         write_claimed: bool,
     ) -> InvocationContext<'a> {
         InvocationContext {
+            #[cfg(target_os = "linux")]
+            vault_socket: None,
+            credential: None,
             processes,
             access: crate::dispatch::AccessClass::Read,
             params,
@@ -238,6 +241,9 @@ mod tests {
             "workspace": "fixture", "path": "note.txt", "content": "x", "mode": "create"
         });
         let mut context = InvocationContext {
+            #[cfg(target_os = "linux")]
+            vault_socket: None,
+            credential: None,
             processes: &mut crate::process::ProcessManager::default(),
             access: crate::dispatch::AccessClass::Read,
             params: &params,
@@ -291,6 +297,9 @@ mod tests {
             let session = SessionContext::new("s1".into(), 0, 0, &mut workspace);
             let page = {
                 let mut ctx = InvocationContext {
+                    #[cfg(target_os = "linux")]
+                    vault_socket: None,
+                    credential: None,
                     processes: &mut crate::process::ProcessManager::default(),
                     access: crate::dispatch::AccessClass::Read,
                     params: &json!({ "workspace": "fixture", "path": ".", "maxEntries": 1 }),
@@ -311,6 +320,9 @@ mod tests {
         let mut workspace = workspace(dir.path());
         let session = SessionContext::new("s2".into(), 0, 0, &mut workspace);
         let mut ctx = InvocationContext {
+            #[cfg(target_os = "linux")]
+            vault_socket: None,
+            credential: None,
             processes: &mut crate::process::ProcessManager::default(),
             access: crate::dispatch::AccessClass::Read,
             params: &json!({ "workspace": "fixture", "path": ".", "maxEntries": 1, "cursor": old_cursor }),

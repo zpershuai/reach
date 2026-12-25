@@ -242,3 +242,82 @@ The shared [example package, keys, report and plan](../../fixtures/skills.json) 
 A package contains up to 16 UTF-8 path/content pairs totaling 32 KiB of text. Sort by path bytes, hash each path then content, each prefixed by its unsigned 32-bit big-endian byte length, with SHA-256. Encode the digest in lowercase hex. The manifest and references share one revision.
 
 Engines use their own bearer on the configured origin. POST `/engine/skills/sync` with the fixture report shape (local/managed switches, up to 32 summaries per source, applied generation, errors and last sequence, initially zero). The plan returns the next sequence, target generation and up to 32 operations. A null revision explicitly removes a target. Apply only the named operations. A local-only Engine may acknowledge a removal-only plan without accessing a managed directory. The Gateway releases those targets and defers any disk cleanup until management resumes. Removal batches can precede installations in the same generation, so always check the returned targets. Missing revision is invalid. On 409 use the returned sequence to resubmit the current report. POST `/engine/skills/package` with generation, name and revision to receive `{"files":[...]}`. Verify before activation and report the applied generation only after success. Errors are LOCAL_INVALID, MANAGED_INVALID, INSTALL_FAILED or MANAGED_DISABLED. Sync and package bodies are limited to 64 KiB encoded. A failed request never instructs deletion.
+
+## Credential Vault
+
+This optional extension uses internal methods on a ready, owned session. The public RPC interface rejects direct and wrapped calls. No existing grant authorizes use. Each request needs explicit scope assignment and fresh approval by the designated console admin. See [key ownership and rotation](../../SECURITY.md#credential-vault-trust-boundary).
+
+1. The Gateway first signs a scoped `credential.prepare` probe with an empty payload. The vault returns the authorization ID and a fresh connection epoch without reserving a slot. The Gateway signs a second prepare covering that epoch. The epoch cannot cross a connection or service restart. The device checks local enrollment and reserves a short-lived challenge. The Gateway checks the independently pinned recipient fingerprint before presenting the approval form.
+2. The trusted UI encrypts input for that Consumer or selects a matching protected reference. The Gateway checks current policy, identity and the immutable decision before signing `credential.deposit`. Acknowledgment releases an opaque handle to the requester.
+3. The Gateway signs a distinct `credential.invoke` only for a live owner and matching handle. Both Engine and vault verify the signature, command, scope, session and deadline. The authenticated Consumer must win a single atomic claim before delivery. A fresh transport request ID cannot renew it.
+4. Use `credential.status` for bounded outcomes and `credential.revoke` to invalidate unclaimed authority. Revocation and claim share a serialization point on the device. A lost response can mean an unknown outcome. Neither cancellation nor expiry undoes a completed claim.
+
+Session loss, key or registration replacement, policy withdrawal and restart invalidate live authorizations. Re-enroll changed keys through the local operator and update console pins independently. A saved record requires its own explicit retention decision and fresh authorization for each use. Revoke it locally to block outstanding references and schedule secure deletion.
+
+### Credential encoding v1
+
+Use RFC 9180 base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM and UTF-8 info `reach-vault-v1`. Encode the 32-byte encapsulated key followed by the ciphertext including its 16-byte tag as lowercase hex. Input is 1–4096 UTF-8 bytes. A reuse payload is instead a 32-byte opaque record generation in lowercase hex. The second prepare carries the 32-byte epoch as lowercase hex. Other commands carry the empty string.
+
+Associated data is the compact UTF-8 JSON array below with the named values substituted. String identifiers are printable non-space ASCII up to 128 bytes, targets up to 512 bytes. Times are Unix milliseconds and all numbers are unsigned safe integers. IDs for authorization, revision, recipient key and active challenge are 32 bytes each in lowercase hex. The key ID is SHA-256 of the raw recipient public key.
+
+```text
+["reach-vault-v1",engineId,sessionId,principalId,policyRevision,approverId,authorizationId,consumerId,revision,keyId,operation,target,expiresAt,challenge,mode,useUntil,retainUntil]
+```
+
+Use Ed25519 with a 32-byte pinned raw Gateway public key. Sign compact UTF-8 JSON of the array containing the method, the associated data as a JSON string, and lowercase hex SHA-256 of the ASCII payload. Use lowercase hex for the 64-byte signature. See the [synthetic vector](../../fixtures/credential-envelope.json), generated with `node scripts/credential-vector.mjs`.
+
+### Linux local enrollment v1
+
+Provision a disposable Linux test instance with three distinct unprivileged service accounts. Reserve one UID per additional Consumer. Keep keys and browser profiles private to the designated account. Give the Engine and Consumers access to the vault socket through a dedicated group. The socket directory must belong to the vault UID, mode 0750, below root-owned directories. The vault holds a private lock file beside its socket for the lifetime of the listener. Leave this file in place across restarts. Keep the registry and executables root-owned with no group or other write access, no symlinks and no set-ID bits. Use a standalone executable with protected libraries. Validate the digest on installation and on claim. The operator is responsible for protecting the installed dependency tree and running only the enrolled application under its dedicated account.
+
+Example registry template for an isolated synthetic test. Replace paths, numeric UIDs and placeholders locally. Use raw 32-byte public keys encoded as 64 lowercase hex characters, an SHA-256 executable revision and distinct keys for messaging and recipient encryption.
+
+```json
+{
+  "version": 1,
+  "engineId": "engine-a",
+  "engineUid": 12001,
+  "vaultUid": 12002,
+  "socket": "/run/reach-example/vault.sock",
+  "gatewayKey": "<gateway-public-key>",
+  "consumers": [{
+    "consumerId": "synthetic",
+    "uid": 12003,
+    "executable": "/opt/reach-example/synthetic",
+    "revision": "<executable-sha256>",
+    "recipient": "<recipient-public-key>",
+    "proofKey": "<consumer-proof-public-key>",
+    "operation": "login",
+    "target": "https://login.example.test/"
+  }]
+}
+```
+
+Exchange compact JSON over a Unix stream socket with a four-byte unsigned big-endian length (1–16384 bytes). Verify Linux peer credentials on both ends. Engine requests carry `method` and `command`. The Consumer signs the ASCII string `reach-consumer-v1:<fresh-32-byte-hex-challenge>:<revision>` with its enrolled Ed25519 proof key. Reject a different UID, duplicate identity, changed executable or replayed proof. This separate local enrollment requires no change to the Engine binary.
+
+Build the standalone test adapter with `cargo build --locked -p reach-consumer --bin reach-synthetic`. As the isolated adapter account, run `reach-synthetic --generate "$KEY_FILE"` in a private directory. Put only its public output in the operator-managed registry. Start `reach-vault "$REGISTRY"` as the vault account with a fresh runtime directory and a shared socket group, set `REACH_VAULT_REGISTRY` to that registry for the Engine, and run `reach-synthetic "$REGISTRY" "$KEY_FILE"` as the adapter. The synthetic adapter accepts only the fixed synthetic value and example target in the test. Never provision a real password for this adapter.
+
+After installing the repository dependencies, run `bash scripts/test-credential-linux.sh` on Linux with a compatible `REACH_TEST_IMAGE` and Docker. It stages only the required test files and executes with container networking disabled. The test checks unprivileged roles, a signed deposit, rejected impersonation, a successful receipt and refusal of a second invocation.
+
+### Private retention on Linux
+
+Use a dedicated Consumer account with an encrypted GNOME login keyring and Secret Service. Install secret-tool, gdbus and timeout in /usr/bin. Set DBUS_SESSION_BUS_ADDRESS to a single unix:path socket under an owner-only directory for that account. Keep the private key in an absolute, canonical 0700 directory on a durable local filesystem. Use one directory per Consumer. Never share the Engine session bus, profile or home directory. Unlock the encrypted collection privately before starting the Consumer. Do not configure a passwordless keyring.
+
+An authenticated poll sends availability and a bounded list of opaque scope hashes, generations and deadlines to the local vault after the proof. The Gateway receives at most one matching generation. Only the private review shows the choice to reuse. A new review defaults to one use. Selecting save sets a one-hour deadline. A successful save replaces the previous matching generation even if login subsequently fails. A failed save prevents login. Reuse requires a new approval, an unlocked store and the same authority, principal, policy revision, approver, device, adapter revision, recipient, operation and target.
+
+To remove all records of one Consumer, stop new approvals, cancel pending requests and stop that adapter. As its protected account with the same bus, run `reach-credential-remove "$PRIVATE_DIR"` with the directory containing its key. Check for exit status zero. The local index at generations.json contains no credential data. It persists invalidations before deletion. If removal is unconfirmed, keep the directory intact, restore access to the original keyring and rerun the command. Normal polls also retry deletion and expire old entries. For cleanup when the browser is idle, schedule a periodic owner-only run of `reach-credential-remove --expired "$PRIVATE_DIR"` in the same protected session. Never restore a stale index. Finish removal before retiring a profile, changing keys or rolling back. An operation that already claimed its credential may finish.
+
+Run `bash scripts/test-credential-store.sh` for a temporary isolated keyring. The container suite requires matching Ubuntu userspace and the same system packages on the build host. It stages the packaged tools and linked libraries without copying a home directory.
+
+### Chrome form Consumer on Linux
+
+This optional adapter supports a dedicated, trusted HTTPS site with a preselected account. Use Chrome for Testing or a Chrome build that supports unpacked extensions and Linux Native Messaging. Run a current, sandboxed browser under its own protected account. Require an isolated display session, a private home and profile, no browser sync, password saving, remote debugging, additional extensions or workspace access. Never use a personal profile. The browser and approved site can see the password. Keep browser data private and treat the resulting session as sensitive.
+
+1. Choose an operator-controlled HTTPS DNS origin ending in a slash, without a port or path. Build with `REACH_LOGIN_ORIGIN=https://login.example.test/ cargo build --locked --release -p reach-consumer --bins`. The example origin is the default. The extension is embedded in the host, so a change requires a new revision and enrollment.
+2. Install reach-browser as /opt/reach/reach-browser, owned by root with mode 0755. As the operator, create /etc/reach and run `/opt/reach/reach-browser --package /etc/reach/extension` into a new directory. Keep all files and ancestors root-owned and non-writable by other users. Use a root-owned browser registry at /etc/reach/browser.json following the earlier example. Set consumerId to browser, operation to login, executable to the installed host, target to the compiled origin and revision to the host's SHA-256 digest.
+3. As the dedicated account create 0700 directories under the private home for .config/reach, .config/reach-chrome, .config/reach-chrome/Default and .config/reach-chrome/NativeMessagingHosts. Run `/opt/reach/reach-browser --generate "$HOME/.config/reach/keys"` and have the operator enroll the two public values in the registry. Copy org.reach.private_login.json from the package into NativeMessagingHosts. Leave its single allowed extension origin unchanged. In a **new** profile initialize Default/Preferences with `{"credentials_enable_service":false,"profile":{"password_manager_enabled":false}}`. Run `/opt/reach/reach-browser --check` as this account.
+4. Configure the Engine and vault to use this registry. Use an authenticated private session bus as above for retention. As the browser account launch the root-installed chrome executable with `--user-data-dir="$HOME/.config/reach-chrome" --load-extension=/etc/reach/extension --disable-extensions-except=/etc/reach/extension` and the target URL. Keep exactly one matching tab open and focused. Only enable the assignment after verifying the fingerprint. A failed form check requires a fresh request.
+
+The top-level login document at / must contain exactly one visible password field in a single form with id reach-login, method POST, action /session, default URL encoding, and no other controls, target, frames or base element. The input must have name password and autocomplete="off". Use a simple document without shadow trees or a controlling service worker. Polling pauses while the document is unfocused. Avoid redirects. The only accepted response is a direct HTTP 200 at /session with exactly one `<meta name="reach-login" content="authenticated">` on genuine success. The extension restricts top-level and nested frame POST destinations in this dedicated profile. It never returns the browser session to Reach. No general form automation, desktop login or MFA bypass is supported.
+
+For a synthetic rehearsal run `node scripts/test-credential-form.mjs` and `REACH_TEST_BROWSER=1 bash scripts/test-credential-linux.sh`. Supply REACH_TEST_CHROME_DIR for a different packaged browser directory. The offline disposable container uses a generated fixture certificate and disables the inner Chrome sandbox for that isolated test only. Do not copy its flags into deployment. To uninstall, withdraw assignments, cancel outstanding approvals, close Chrome and complete local record deletion. Remove the registration and native manifest, retire the dedicated keys, profile and extension files, and restart the affected isolated services with the updated registry.

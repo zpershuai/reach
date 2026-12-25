@@ -225,3 +225,22 @@ test("skill assignments pin the identity, engine, source and revision through cr
     f.close();
   }
 });
+
+test("a credential crossing its deadline during cleanup still notifies its owner", () => {
+  const directory = mkdtempSync(join(tmpdir(), "reach-expiry-boundary-"));
+  const store = new ConsoleStore(directory);
+  let now = 1000;
+  let ticking = false;
+  const access = new ClientAccess(store, () => ticking ? now++ : now);
+  try {
+    const issued = access.create("Expiry boundary", 2000);
+    const changes: AccessChange[] = [];
+    access.subscribe(change => changes.push(change));
+    now = 1999;
+    ticking = true;
+    access.expire();
+    access.expire();
+    assert.deepEqual(changes, [{ principalId: issued.client.id, reason: "expiry" }]);
+    assert.throws(() => access.requireDelegated(`Bearer ${issued.token}`), isUnauthorized);
+  } finally { access.close(); store.close(); rmSync(directory, { recursive: true, force: true }); }
+});

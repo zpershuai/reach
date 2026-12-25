@@ -99,6 +99,7 @@ Git ignores `.reach/`, `deploy/*.env` and the real `deploy/engines.json` registr
 | `REACH_ENGINES_FILE` | None | Private additional-Engine registry; Compose mounts `/run/reach/engines.json` |
 | `REACH_HEARTBEAT_INTERVAL_SECS` | `120` | Positive seconds; `15` is an example |
 | `REACH_HTTP_LOG` | Off | `1` logs request paths, statuses and durations |
+| `REACH_ENV` | `online` | Online preserves the installed data directory. Set `pre` to use the `pre/` subdirectory for SQLite, WAL and console setup. Match this value for admin commands. Mount a separate pre volume to prevent access to online files. |
 | `REACH_DATA_DIR` | Unset; console disabled | Writable persistent directory for `reach.db`, WAL, administration, devices and audit. Recommended directory `0700`, database `0600`; unwritable storage prevents startup |
 | `REACH_PUBLIC_ORIGIN` | HTTP origin of loopback listener | Full external origin, e.g. `https://gateway.example.com`, without path/trailing slash. Required for console on non-loopback listeners; also MCP OAuth issuer and resource base (`<origin>/mcp`) |
 | `REACH_ADMIN_SETUP_TOKEN` | Generated in `admin-setup-token` in the data directory when no administrator exists | Private `0600` file, never logged; safely reused, removed after setup, not created for an existing administrator. May be set explicitly in private env; see the console guide |
