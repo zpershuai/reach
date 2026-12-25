@@ -3,7 +3,7 @@
   "name": "Reach private login",
   "version": "1.0.0",
   "minimum_chrome_version": "109",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwYvbbcDoQnIg+32F8ESnXoNluDW3CsKLMejiiTFi7+3DMfE158W4t8FWnSJLxIH0XH/ZxSEsrpzl0fr44JYHkjOfFpxOr+ffH2XhprBKDDBb1jl1c1MAMvFUUWYNduzj9PK/iZvhL52uuAu0nM02tCHcTFi2Q23em015CU+vhKtXs51uWqcowgXa4Umg4z5B7ITr1rZ56vBrIm3DKJdKFYmcueS6KyegqKt3Lpo4mZMS6WVGH/Gu+8P44+60v/4e7pxtKAlWzn9ppdRR0piO9vEy6y3kCbP5GBQBD+3zvSIbMtydnXZxQcZV6krYhTVota+sx33MDQixH1VmLjCH+QIDAQAB",
+  "key": "{{PUBLIC_SPKI}}",
   "permissions": [
     "nativeMessaging",
     "webNavigation",

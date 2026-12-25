@@ -29,7 +29,7 @@ fn web_crypto_to_consumer() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../fixtures/credential-envelope.json")).unwrap();
     let command: Command = serde_json::from_value(fixture["command"].clone()).unwrap();
-    let public = unhex(fixture["gatewayKey"].as_str().unwrap()).unwrap();
+    let public = unhex(fixture["gatewaySigner"].as_str().unwrap()).unwrap();
     assert!(command.verify("credential.deposit", &public));
     assert!(!command.verify("credential.invoke", &public));
     assert_eq!(open(&[7; 32], &command).unwrap().as_slice(), b"synthetic");

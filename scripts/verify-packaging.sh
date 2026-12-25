@@ -16,6 +16,7 @@ cleanup() {
 trap cleanup EXIT
 
 bash scripts/package-engine.sh "$work/engine"
+bash deploy/workflows/package-vault.sh "$work/vault"
 engine="$work/engine/engine-linux-x64-musl"
 image=reach-gateway:verification
 bash scripts/package-gateway.sh "$work/gateway" "$image"

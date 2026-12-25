@@ -32,6 +32,7 @@ npm --prefix packages/gateway-console ci --ignore-scripts
 npm --prefix packages/gateway-console test
 npm --prefix packages/gateway-console run build
 npm --prefix packages/reach-rpc test
+node --test deploy/workflows/check-migration.test.mjs
 npm --prefix packages/grok-bot-mcp-connector test
 bash scripts/validate-round1.sh
 bash scripts/validate-round1.sh fs.read.deadline.request.json

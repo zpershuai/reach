@@ -24,18 +24,7 @@ case "$(uname -s)/$(uname -m)" in
   Darwin/x86_64) target=x86_64-apple-darwin; asset=engine-darwin-x64 ;;
   *) echo "Unsupported Engine packaging platform" >&2; exit 1 ;;
 esac
-# Keep developer accounts and absolute build paths out of distributed binaries.
-export CARGO_ENCODED_RUSTFLAGS="$(python3 - "$repo_root" <<'FLAGS'
-import os, sys
-from pathlib import Path
-existing = os.environ.get('CARGO_ENCODED_RUSTFLAGS')
-flags = existing.split('\x1f') if existing else os.environ.get('RUSTFLAGS', '').split()
-flags += ['--remap-path-prefix=' + sys.argv[1] + '=.',
-          '--remap-path-prefix=' + os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')) + '=cargo-registry',
-          '--remap-path-prefix=' + str(Path.home()) + '=builder']
-print('\x1f'.join(flags), end='')
-FLAGS
-)"
+source scripts/rust-release-flags.sh
 cargo build --release --locked -p reach-rpc --bin engine --target "$target"
 binary="${CARGO_TARGET_DIR:-$repo_root/target}/$target/release/engine"
 [[ -x "$binary" ]]

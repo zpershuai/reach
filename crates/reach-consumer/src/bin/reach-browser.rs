@@ -28,13 +28,23 @@ mod linux {
         [
             (
                 "manifest.json",
-                include_str!("../../extension/manifest.json"),
+                include_str!("../../extension/manifest.template.json"),
             ),
             ("form.js", include_str!("../../extension/form.js")),
             ("rules.json", include_str!("../../extension/rules.json")),
             ("worker.js", include_str!("../../extension/worker.js")),
         ]
-        .map(|(name, source)| (name, source.replace("https://login.example.test/", TARGET)))
+        .map(|(name, source)| {
+            let mut data = source.replace("https://login.example.test/", TARGET);
+            if name == "manifest.json" {
+                let identity: String = include_str!("../../extension/identity.pem")
+                    .lines()
+                    .filter(|line| !line.starts_with("-----"))
+                    .collect();
+                data = data.replace("{{PUBLIC_SPKI}}", &identity);
+            }
+            (name, data)
+        })
     }
     fn manifest() -> Value {
         json!({"name":NAME,"description":"Reach private login","path":HOST,"type":"stdio","allowed_origins":[ALLOWED]})

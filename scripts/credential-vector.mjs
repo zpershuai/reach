@@ -32,7 +32,7 @@ const payload = await sealCredential(recipient.toString("hex"), binding(scope), 
 console.log(
   JSON.stringify(
     {
-      gatewayKey: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"),
+      gatewaySigner: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"),
       recipient: recipient.toString("hex"),
       command: signCommand(privateKey, "credential.deposit", scope, payload),
     },

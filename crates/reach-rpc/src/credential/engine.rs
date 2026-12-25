@@ -166,7 +166,7 @@ fn credential_authority_precedes_ipc() {
         engine_uid: 12001,
         vault_uid: 12002,
         socket: String::new(),
-        gateway_key: f["gatewayKey"].as_str().unwrap().into(),
+        gateway_key: f["gatewaySigner"].as_str().unwrap().into(),
         consumers: vec![Registration {
             consumer_id: "synthetic".into(),
             uid: 12003,
