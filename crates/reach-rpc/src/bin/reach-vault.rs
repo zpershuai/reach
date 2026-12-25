@@ -33,7 +33,7 @@ mod linux {
     };
 
     fn serve(socket: UnixStream, config: &Enrollment, state: &Mutex<Vault>) -> io::Result<()> {
-        let uid = rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw();
+        let uid = peer_uid(&socket)?;
         peer(&socket, uid)?;
         if uid == config.engine_uid {
             let epoch = nonce()?;
@@ -157,10 +157,10 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            let Ok(peer) = rustix::net::sockopt::socket_peercred(&socket) else {
+            let Ok(uid) = peer_uid(&socket) else {
                 continue;
             };
-            let Some((workers, limit)) = slots.get(&peer.uid.as_raw()) else {
+            let Some((workers, limit)) = slots.get(&uid) else {
                 continue;
             };
             if workers.load(Ordering::Relaxed) >= *limit {

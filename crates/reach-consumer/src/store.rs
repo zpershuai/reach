@@ -94,7 +94,7 @@ impl Store {
         let meta = fs::metadata(path.parent().ok_or_else(denied)?)?;
         check(meta.uid() == uid && meta.mode() & 0o077 == 0 && fs::metadata(path)?.uid() == uid)?;
         let socket = UnixStream::connect(path)?;
-        check(rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw() == uid)?;
+        check(reach_rpc::credential::local::peer_uid(&socket)? == uid)?;
         Ok(bus)
     }
     fn run(&self, program: &str, args: &[&str], input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {

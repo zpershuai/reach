@@ -75,9 +75,36 @@ pub fn nonce() -> io::Result<String> {
     SystemRandom::new().fill(&mut raw).map_err(|_| invalid())?;
     Ok(hex(&raw))
 }
+/// Linux reports pid 0 when the peer is outside this PID namespace.
+/// Use the kernel's raw ucred layout: rustix::Pid requires a nonzero value.
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = size;
+    // SAFETY: stream owns the live fd, and both output buffers are valid
+    // for their declared sizes for the duration of this synchronous call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    check(len == size && cred.uid != u32::MAX)?;
+    Ok(cred.uid)
+}
 pub fn peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
-    let actual = rustix::net::sockopt::socket_peercred(stream)?;
-    check(actual.uid.as_raw() == uid)?;
+    check(peer_uid(stream)? == uid)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))
 }
@@ -400,6 +427,19 @@ mod tests {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ));
     }
+    #[test]
+    #[ignore = "scripts/test-credential-linux.sh supplies a listener outside this PID namespace"]
+    fn authenticates_peer_in_another_pid_namespace() {
+        let expected = std::env::var("REACH_TEST_PEER_UID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let socket = UnixStream::connect("/tmp/peer.sock").unwrap();
+        assert_eq!(peer_uid(&socket).unwrap(), expected);
+        peer(&socket, expected).unwrap();
+        assert!(peer(&socket, expected ^ 1).is_err());
+    }
+
     #[test]
     fn bounded_authenticated_channel() {
         let (a, b) = UnixStream::pair().unwrap();

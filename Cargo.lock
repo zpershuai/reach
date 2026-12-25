@@ -591,6 +591,7 @@ dependencies = [
 name = "reach-rpc"
 version = "0.4.0"
 dependencies = [
+ "libc",
  "regex",
  "ring",
  "rustix",

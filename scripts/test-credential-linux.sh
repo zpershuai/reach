@@ -6,6 +6,26 @@ npm run build --prefix packages/reach-rpc
 # Only stage test inputs. Never mount a workspace, deployment or real keyring.
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
+# A listener on the host has no PID in the disposable container. Its UID
+# must still be authenticated, just as for separate Vault and Engine containers.
+cargo test --locked --no-run --lib -p reach-rpc --message-format=json >"$stage/build.json"
+python3 - "$stage/build.json" "${REACH_TEST_IMAGE:-ubuntu:22.04}" <<'PYTHON'
+import json, os, socket, subprocess, sys, tempfile
+with open(sys.argv[1]) as build:
+    binary, = [r["executable"] for r in map(json.loads, build)
+               if r.get("executable") and r["target"]["name"] == "reach_rpc" and r["profile"]["test"]]
+with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as listener:
+    path = directory + "/peer.sock"
+    listener.bind(path)
+    listener.listen()
+    subprocess.run(["docker", "run", "--rm", "--network", "none", "--security-opt=no-new-privileges",
+                    "--mount", f"type=bind,src={path},dst=/tmp/peer.sock,readonly",
+                    "--mount", f"type=bind,src={binary},dst=/test-peer,readonly",
+                    "-e", f"REACH_TEST_PEER_UID={os.getuid()}", sys.argv[2],
+                    "/test-peer", "--ignored", "--exact",
+                    "credential::local::tests::authenticates_peer_in_another_pid_namespace"], check=True, timeout=60)
+PYTHON
+rm -f "$stage/build.json"
 cp target/debug/{engine,reach-vault,reach-synthetic,reach-browser,reach-credential-remove} "$stage/"
 cp "$(command -v node)" "$stage/node"
 cp scripts/test-credential-linux.mjs packages/gateway-console/src/credential-envelope.ts packages/reach-rpc/src/credential-signing.ts "$stage/"
