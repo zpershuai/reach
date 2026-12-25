@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { hashPassword, normalizeUsername, validPassword } from "./credentials.js";
+import { consoleDataDir } from "./config.js";
 import { ConsoleStore } from "./store.js";
 import { UserStore } from "./users.js";
 
@@ -39,7 +40,7 @@ async function firstLine(stdin: Readable): Promise<string> {
 export async function runAdminCommand(args: string[], io: AdminCliIo): Promise<number> {
   const [command, rawUsername, ...extra] = args;
   if (command !== "reset-password" || !rawUsername || extra.length) { io.stderr.write(usage); return command === "--help" || command === "-h" ? 0 : 2; }
-  const dataDir = io.env.REACH_DATA_DIR?.trim();
+  const dataDir = consoleDataDir(io.env);
   if (!dataDir) { io.stderr.write("ADMIN_RESET_FAILED: set REACH_DATA_DIR to the Gateway data directory\n"); return 1; }
   const username = normalizeUsername(rawUsername);
   const store = new ConsoleStore(dataDir);

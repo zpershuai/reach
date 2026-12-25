@@ -99,6 +99,7 @@ PY
 | `REACH_ENGINES_FILE` | 无 | 额外 Engine 的私有注册表；Compose 示例挂载到 `/run/reach/engines.json` |
 | `REACH_HEARTBEAT_INTERVAL_SECS` | `120` | 单位秒，正整数；可按需设置为 `15` |
 | `REACH_HTTP_LOG` | 关闭 | `1` 启用请求路径、状态与耗时日志 |
+| `REACH_ENV` | `online` | `online` 保持现有数据目录，`pre` 使用其中的 `pre/` 子目录保存 SQLite、WAL 和控制台初始化文件。管理命令须使用相同环境。为预发单独挂载数据卷，避免预发进程访问线上文件。 |
 | `REACH_DATA_DIR` | 无；控制台关闭 | 可写的持久化目录，保存 `reach.db`、WAL 及管理员、设备和审计数据；目录建议权限 `0700`，数据库权限 `0600`；不可写时启动失败 |
 | `REACH_PUBLIC_ORIGIN` | 回环监听的 HTTP origin | 控制台的完整外部 origin，例如 `https://gateway.example.com`，不带尾部斜线或路径；启用控制台且非回环监听时必填；同时作为 MCP OAuth 的 issuer 和资源地址（`<origin>/mcp`） |
 | `REACH_ADMIN_SETUP_TOKEN` | 无管理员时自动生成到数据目录 `admin-setup-token`（0600，不输出到日志） | 可显式在私有 env 配置；自动文件安全复用，设置成功删除，已有管理员不生成；读取方式见控制台文档 |

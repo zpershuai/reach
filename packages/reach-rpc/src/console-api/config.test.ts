@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { createGateway } from "../gateway.js";
+import { ConsoleStore } from "./store.js";
 import { parseConsoleConfig } from "./config.js";
 
 test("console configuration parses all variables and requires an origin on a public bind", () => {
@@ -68,4 +69,27 @@ test("without a data directory the console and its administrator API return 404"
       assert.equal((await fetch(`http://127.0.0.1:${address.port}${path}`)).status, 404);
     }
   } finally { await new Promise<void>(resolve => gateway.close(() => resolve())); }
+});
+
+test("online keeps the legacy SQLite file and pre isolates settings and schema versions", () => {
+  const directory = mkdtempSync(join(tmpdir(), "reach-environments-"));
+  const config = (environment?: string) => parseConsoleConfig({
+    REACH_DATA_DIR: directory, REACH_ENV: environment,
+  }, "127.0.0.1", 8787)!;
+  try {
+    assert.equal(config().dataDir, directory);
+    assert.equal(config("online").dataDir, directory);
+    assert.equal(config("pre").dataDir, join(directory, "pre"));
+    for (const bad of ["", "test", "../online", "PRE"]) assert.throws(() => config(bad), /REACH_ENV/);
+    const online = new ConsoleStore(config().dataDir);
+    const pre = new ConsoleStore(config("pre").dataDir);
+    try {
+      online.db.prepare("INSERT INTO settings VALUES (?, ?)").run("theme", "dark");
+      assert.equal(pre.db.prepare("SELECT value FROM settings WHERE key='theme'").get(), undefined);
+      pre.db.prepare("INSERT INTO settings VALUES (?, ?)").run("theme", "light");
+      pre.db.exec("PRAGMA user_version=99");
+      assert.equal(online.db.prepare("SELECT value FROM settings WHERE key='theme'").get()!.value, "dark");
+      assert.notEqual(online.db.prepare("PRAGMA user_version").get()!.user_version, 99);
+    } finally { pre.close(); online.close(); }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
