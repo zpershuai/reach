@@ -1,9 +1,11 @@
+import { credentialReply } from "./credential.js";
+import { actions, actionSchemas } from "../credential-contract.js";
 import { GatewayHttpError, SessionReplacedError } from "./gateway.js";
 import { InProcessGatewayClient, type EngineApi } from "./in-process.js";
 import { McpProtocol } from "./protocol.js";
 import { GrantAwareInvoker } from "./invoker.js";
 import { toolError, toolText } from "./result.js";
-import { deviceTools, staticDeviceScopedTools } from "./tools.js";
+import { credentialTools, deviceTools, staticDeviceScopedTools } from "./tools.js";
 import { MCP_VERSION } from "./version.js";
 import type { CallerContext } from "../console-api/events.js";
 
@@ -77,6 +79,9 @@ export class RemoteMcpServer {
       const method = METHODS[String(tool.name)];
       return !method || !this.canMethod || this.canMethod(method);
     });
+    if (this.canMethod?.("credential.request")) {
+      permitted.push(...credentialTools(true).map(tool=>({...tool,name:String(tool.name).replace(".","_")})));
+    }
     return [...permitted, {
       name: "device_status", description: "Observe a device connection without opening or canceling its session. Poll after retryAfterMs when connecting.",
       inputSchema: { type: "object", properties: { deviceId: { type: "string" } }, required: ["deviceId"], additionalProperties: false },
@@ -99,15 +104,24 @@ export class RemoteMcpServer {
       const status = this.selectedId ? this.engines.get(this.selectedId)?.status() : undefined;
       return toolText({ mcpVersion: MCP_VERSION, ...(this.selectedId ? { deviceId: this.selectedId } : {}), gatewayVersion: status?.gatewayVersion ?? null, engineVersion: status?.engineVersion ?? null });
     }
-    if (!method && !["pick_device", "list_workspaces", "device_status", "session_close", "get_versions"].includes(call.name)) return toolError(`INVALID_PARAMS: Unknown tool: ${call.name}`);
+    const action = actions.find(a => call.name === "credential_" + a);
+    if (!action && !method && !["pick_device", "list_workspaces", "device_status", "session_close", "get_versions"].includes(call.name)) return toolError(`INVALID_PARAMS: Unknown tool: ${call.name}`);
     if (typeof deviceId !== "string" || !deviceId) return toolError("INVALID_PARAMS: A non-empty deviceId is required.");
     const api = this.engines.get(deviceId);
+    if (!api && action) return toolError("PERMISSION_DENIED");
     if (!api) return toolError(`INVALID_PARAMS: Unknown device: ${deviceId}`);
+    if (this.clients.has(deviceId) && !this.clients.get(deviceId)!.usesApi(api)) this.clients.delete(deviceId);
+    if (action) {
+      if (!actionSchemas[action].safeParse(parameters).success) return toolError("INVALID_PARAMS");
+      if (!api.credentials || (action === "request" && !api.credentials.allowed(parameters, this.caller)))
+        return toolError("PERMISSION_DENIED");
+      if (action !== "request" && !this.clients.get(deviceId)?.owns(api.status().sessionId))
+        return toolError("CREDENTIAL_NOT_FOUND");
+    }
     if (method?.startsWith("skill.")) {
       const allowed = api.authorizeSkill?.(method, parameters, this.caller) ?? this.canMethod?.(method);
       if (allowed === false) return toolError("SKILL_NOT_FOUND");
     }
-    if (this.clients.has(deviceId) && !this.clients.get(deviceId)!.usesApi(api)) this.clients.delete(deviceId);
     if (call.name === "get_versions") return toolText({ deviceId, mcpVersion: MCP_VERSION, gatewayVersion: api.status().gatewayVersion ?? null, engineVersion: api.status().engineVersion ?? null });
     if (call.name === "device_status") {
       const status = api.status();
@@ -126,9 +140,12 @@ export class RemoteMcpServer {
       if (!client && method?.startsWith("process.") && method !== "process.run") return toolError("PROCESS_NOT_FOUND: No owned session for this task.");
       if (!client) { client = new InProcessGatewayClient(api, this.caller); this.clients.set(deviceId, client); }
       client.deadlineAt = this.deadlineAt;
-      const observing = method?.startsWith("process.") && method !== "process.run";
-      if (observing && !client.owns(api.status().sessionId)) return toolError("PROCESS_NOT_FOUND: Owner session ended.");
+      const observeCredential = action && action !== "request";
+      const observing = observeCredential || method?.startsWith("process.") && method !== "process.run";
+      if (observing && !client.owns(api.status().sessionId))
+        return toolError(observeCredential ? "CREDENTIAL_NOT_FOUND" : "PROCESS_NOT_FOUND: Owner session ended.");
       const status = observing ? await client.status() : await client.begin();
+      if (observeCredential && (status.status !== "ready" || !client.owns(status.sessionId))) return toolError("CREDENTIAL_NOT_FOUND");
       if (call.name === "pick_device") this.selectedId = deviceId;
       if (status.status !== "ready") return toolText({ deviceId, status: "connecting", retryAfterMs: 1000 });
       if (call.name === "pick_device") return toolText({ selectedDeviceId: deviceId, status: "ready" });
@@ -136,7 +153,11 @@ export class RemoteMcpServer {
         if (status.workspaces === undefined) return toolError("WORKSPACES_UNAVAILABLE: This Engine did not advertise workspace names.");
         return toolText({ deviceId, status: "ready", workspaces: status.workspaces, processWorkspaces: status.processWorkspaces ?? [] });
       }
-      if (status.leaseExpiresAt && Date.parse(status.leaseExpiresAt) <= Date.now() + 60_000) await client.renew();
+      if (!observeCredential && status.leaseExpiresAt && Date.parse(status.leaseExpiresAt) <= Date.now() + 60_000) await client.renew();
+      if (action) {
+        const reply = await api.credentials!.call(action, parameters, this.caller);
+        return credentialReply(action, parameters, reply);
+      }
       const result = await this.invoker.call(client, method!, parameters);
       if (result.isError) {
         const content = result.content as Array<{ text: string }>;
@@ -154,6 +175,7 @@ export class RemoteMcpServer {
         this.clients.delete(deviceId);
         return toolError("ENGINE_BUSY: Another controller owns this Engine. Close its session and try again.");
       }
+      if (action) return toolError("CREDENTIAL_UNAVAILABLE");
       return toolError(cause instanceof Error ? cause.message : "INTERNAL_ERROR: Engine operation failed.");
     }
   }

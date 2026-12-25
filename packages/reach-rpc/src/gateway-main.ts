@@ -1,3 +1,4 @@
+import { signingKey } from "./console-api/credential-policy.js";
 import { parseUpdateConfig } from "./gateway-update.js";
 import { createGateway } from "./gateway.js";
 import { readFileSync } from "node:fs";
@@ -48,6 +49,7 @@ function start(): void {
     throw new ConfigurationError("Non-loopback Gateway requires authentication");
   }
   const gateway = createGateway({
+    credentialSigningKey: signingKey(process.env.REACH_VAULT_SIGNING_KEY_FILE),
     console: parseConsoleConfig(process.env, host, port),
     update,
     mcp: {

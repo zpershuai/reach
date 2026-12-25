@@ -1,3 +1,4 @@
+pub mod credential;
 pub mod skills;
 pub mod workspace_config;
 mod workspace_watcher;

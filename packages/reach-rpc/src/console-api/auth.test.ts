@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -11,13 +12,13 @@ import { AuthRateLimiter, PeerResolver } from "./auth.js";
 import type { IncomingMessage } from "node:http";
 import { execFileSync, spawn } from "node:child_process";
 
-async function fixture(setupToken: string | undefined = "test-setup-token") {
+async function fixture(setupToken: string | undefined = "test-setup-token", vault = false) {
   const directory = mkdtempSync(join(tmpdir(), "reach-admin-"));
   let now = Date.now();
   const logs: string[] = [];
   const origin = "https://gateway.example.com";
   const controllerToken = "c".repeat(48);
-  const gateway = createGateway({ logger: message => logs.push(message), now: () => now,
+  const gateway = createGateway({ credentialSigningKey: vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: message => logs.push(message), now: () => now,
     heartbeatIntervalSeconds: 1,
     authentication: { controllerToken, engineToken: "e".repeat(48), engineId: "engine-a" },
     console: { dataDir: directory, publicOrigin: origin, setupToken, trustedProxies: [], retentionDays: 30 },
@@ -669,4 +670,31 @@ test("skill endpoints audit authentication failures only, once per route", async
   } finally {
     await f.close();
   }
+});
+
+test("credential assignments require a current, recently authenticated admin and a verified origin",async()=>{
+  const f=await fixture(undefined,true);
+  try {
+    await f.setup();
+    const input={principalId:"controller",engineId:"engine-a",consumerId:"synthetic",operation:"login",
+      target:"https://login.example.test/",revision:"ab".repeat(32),keyId:"cd".repeat(32),approverId:1};
+    const path="vault/assignments";
+    assert.equal((await f.call("vault/decision")).response.status,404);
+    assert.equal((await f.call("vault/lookup",{locator:"ab".repeat(32)})).response.status,404);
+    for(const headers of [{origin:"https://other.example.test"},{"x-csrf-token":"wrong"}] as Record<string,string>[]){
+      assert.equal((await f.call(path,input,headers)).response.status,403);
+    }
+    assert.equal((await f.call(path,{...input,keyId:"invalid"})).response.status,400);
+    assert.equal((await f.call(path,input)).response.status,200);
+    const {id}=(await f.call(path)).data.assignments[0];
+    assert.equal((await f.call(path,{id},{},"DELETE")).response.status,200);
+    assert.equal((await f.call(path)).data.assignments.length,0);
+    await f.call("users",{username:"viewer",password:"a long viewer password",role:"user"});
+    f.advance(601000);
+    assert.equal((await f.call("vault/decision",{})).data.code,"REAUTH_REQUIRED");
+    assert.equal((await f.call(path,input)).data.code,"REAUTH_REQUIRED");
+    await f.signInAs("viewer","a long viewer password");
+    assert.equal((await f.call(path)).data.code,"ROLE_FORBIDDEN");
+    assert.equal((await f.call(path,input)).data.code,"ROLE_FORBIDDEN");
+  }finally{await f.close();}
 });

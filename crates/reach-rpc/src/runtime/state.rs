@@ -146,6 +146,7 @@ impl RuntimeEvent {
     pub fn diagnostic(&self) -> serde_json::Value {
         use serde_json::json;
         let method = |value: &str| match value {
+            name if crate::credential::METHODS.contains(&name) => name.to_owned(),
             "fs.read" | "fs.list" | "fs.stat" | "fs.glob" | "fs.grep" | "fs.write" | "fs.edit"
             | "process.run" | "process.status" | "process.logs" | "process.list"
             | "process.stop" | "session.complete" => value.to_owned(),

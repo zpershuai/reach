@@ -179,6 +179,28 @@ const migrations = [
     engine_id TEXT REFERENCES engines(id) ON DELETE CASCADE, name TEXT NOT NULL,
     PRIMARY KEY(engine_id,name));
   INSERT INTO skill_managed_copies SELECT engine_id,name FROM skill_targets;`,
+  `CREATE TABLE credential_assignments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id TEXT NOT NULL,
+    engine_id TEXT NOT NULL REFERENCES engines(id) ON DELETE CASCADE,
+    consumer_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    approver_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    UNIQUE(principal_id,engine_id,consumer_id,operation,target));
+  CREATE TRIGGER credential_admin_invalid AFTER UPDATE OF role,disabled ON users
+    WHEN NEW.role!='admin' OR NEW.disabled=1 BEGIN
+      DELETE FROM credential_assignments WHERE approver_id=OLD.id;
+    END;
+  CREATE TRIGGER credential_client_removed AFTER DELETE ON client_principals BEGIN
+    DELETE FROM credential_assignments WHERE principal_id=OLD.id;
+  END;
+  CREATE TRIGGER credential_client_revoked AFTER UPDATE OF revoked_at ON client_principals
+    WHEN NEW.revoked_at IS NOT NULL BEGIN
+      DELETE FROM credential_assignments WHERE principal_id=OLD.id;
+    END;`,
 ];
 
 /** Owns the database connection; callers close it after draining audit writes. */

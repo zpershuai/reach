@@ -1,3 +1,6 @@
+import { CredentialCoordinator } from "./credential-coordinator.js";
+import { CredentialPolicy } from "./console-api/credential-policy.js";
+import { negotiateCredentials } from "./credential-contract.js";
 import { InvalidJsonError, PayloadTooLargeError, readJsonBody, sendJson } from "./console-api/http.js";
 export * from "./gateway-policy.js";
 import { GatewayUpdater, updateAdmissionPaused, type UpdateConfig } from "./gateway-update.js";
@@ -84,6 +87,7 @@ const grantRequestSchema = z.object({
 const sessionControlSchema = z.object({ sessionId: z.string().min(1).optional() });
 
 export interface GatewayOptions {
+  credentialSigningKey?: import("node:crypto").KeyObject;
   console?: ConsoleConfig;
   events?: GatewayEvents;
   consoleAssetsDir?: string;
@@ -114,6 +118,10 @@ export interface GatewayServer extends Server { readonly registry: EngineRegistr
 
 export function createGateway(options: GatewayOptions = {}): GatewayServer {
   const authentication = options.authentication;
+  if (options.credentialSigningKey && (!authentication || !options.console?.publicOrigin.startsWith("https://") ||
+      options.credentialSigningKey.type !== "private" || options.credentialSigningKey.asymmetricKeyType !== "ed25519")) {
+    throw new ConfigurationError("Credential Vault requires authentication, an HTTPS console and an Ed25519 signing key");
+  }
   if (options.engines !== undefined && !authentication) throw new ConfigurationError("Multiple Engines require Gateway authentication");
   const engines = authentication ? [authentication, ...(options.engines ?? [])] : [];
   if (new Set(engines.map((engine) => engine.engineId)).size !== engines.length
@@ -164,6 +172,7 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   }, options.now, options.logger) : undefined;
   const auth = store && options.console && events ? new ConsoleAuth(store, options.console, events, options.now, options.logger) : undefined;
   const access = store ? new ClientAccess(store, options.now, options.logger) : undefined;
+  const credentialPolicy = options.credentialSigningKey && store && access ? new CredentialPolicy(store, access, options.now) : undefined;
   const gateway = Object.assign(createServer(), { registry, events, audit });
   const oauth = store && options.console && auth ? new OAuthServer(store, options.console, auth, options.now, access,
     () => [...registry.apis].map(([engineId, api]) => ({ engineId, workspaces: api.status().workspaces }))) : undefined;
@@ -171,9 +180,11 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
     const address = gateway.address();
     return typeof address === "object" && address !== null && ["127.0.0.1", "::1"].includes(address.address);
   };
-  const authorization = new ClientAuthorization(access, authentication?.controllerToken, token => (oauth ?? options.mcp?.oauth)?.verify(token), events, options.logger);
+  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events) : undefined;
+  const authorization = new ClientAuthorization(access, authentication?.controllerToken, token => (oauth ?? options.mcp?.oauth)?.verify(token), events, options.logger, vault);
   const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, { ...options.mcp, events, oauth: oauth ?? options.mcp?.oauth, authorization }, isLoopback);
   const unsubscribeAccess = access?.subscribe(change => {
+    vault?.invalidate();
     authorization.invalidate(change.principalId, registry.apis);
     void mcp.retirePrincipal(change.principalId).catch(() => {
       try { (options.logger ?? console.error)("Client transport cleanup requires retry"); } catch { /* Keep data plane authority invalidated. */ }
@@ -181,7 +192,7 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
     mcp.notifyToolsChanged();
   });
   const consoleServer = store && options.console && events && audit && activity && auth
-    ? new ConsoleServer(store, options.console, registry, events, audit, activity, auth, mcp, oauth!, access!, options.heartbeatIntervalSeconds ?? DEFAULT_HEARTBEAT_INTERVAL_SECONDS, Boolean(options.update), options.now)
+    ? new ConsoleServer(store, options.console, registry, events, audit, activity, auth, mcp, oauth!, access!, options.heartbeatIntervalSeconds ?? DEFAULT_HEARTBEAT_INTERVAL_SECONDS, Boolean(options.update), options.now, credentialPolicy, vault)
     : undefined;
   const selectGateway = (request: IncomingMessage, url: URL): Server | undefined => {
     const selected = url.searchParams.get("engineId");
@@ -233,7 +244,7 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
       sendJson(response, 200, { status: "ok", protocol: "reach-rpc/1.0", gatewayVersion: GATEWAY_VERSION });
       return;
     }
-    if (["/session-wanted", "/session/open", "/session/status", "/session/renew", "/session/close", "/session/rpc", "/grants"].includes(url.pathname)) {
+    if (["/session/credential", "/session-wanted", "/session/open", "/session/status", "/session/renew", "/session/close", "/session/rpc", "/grants"].includes(url.pathname)) {
       void routeAuthorizedControl(request, response, url, authorization, registry.apis, defaultId, isLoopback(), receivedAt);
       return;
     }
@@ -270,6 +281,7 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
     for (const target of gateways.values()) target.server.emit("close");
     audit?.close();
     activity?.close();
+    vault?.close();
     unsubscribeAccess?.();
     authorization.close();
     access?.close();
@@ -304,6 +316,23 @@ async function handleAuthorizedControl(request: IncomingMessage, response: Serve
     if (request.method !== "POST") { sendJson(response, 404, { error: "not found" }); return; }
     const caller = controllerCaller(request.headers["x-reach-client"]);
     let result: EngineResult;
+    if (path === "/session/credential") {
+      response.setHeader("cache-control", "no-store");
+      const body = z
+        .object({
+          sessionId: z.string().min(1),
+          action: z.enum(["request", "status", "cancel", "invoke"]),
+          params: z.record(z.unknown()),
+        })
+        .strict()
+        .parse(await readJsonBody(request));
+      if (!api.credentials || api.status().sessionId !== body.sessionId) {
+        sendJson(response, 403, { error: "PERMISSION_DENIED" });
+        return;
+      }
+      sendJson(response, 200, await api.credentials.call(body.action, body.params, caller));
+      return;
+    }
     if (path === "/session/open" || path === "/session-wanted") {
       const body = await readOptionalJsonBody(request);
       if (path === "/session-wanted") {
@@ -595,7 +624,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
           session.engineId = ready.engineId;
           session.workspaceGenerations = ready.workspaceGenerations;
           session.ready = true;
-          session.methods = ready.methods;
+          session.methods = negotiateCredentials(ready.methods, !!options.credentialSigningKey && !!options.console?.publicOrigin.startsWith("https://"));
           session.workspaces = ready.workspaces;
           session.processWorkspaces = ready.processWorkspaces;
           state.engineVersion = ready.engineVersion;
@@ -710,6 +739,23 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       if (!binding(sessionId) || !state.liveSession?.ready || state.liveSession.closed) return mismatch();
       try { return { statusCode: 200, payload: grants.issueProcess({ ...scope, sessionId }, authority) }; }
       catch { return { statusCode: 400, payload: { error: "invalid process grant payload" } }; }
+    },
+    forwardCredential: async (sessionId,method,params) => {
+      const session = state.liveSession;
+      if (!session?.ready || session.closed || session.sessionId !== sessionId || !session.methods?.includes(method))
+        throw new Error("CREDENTIAL_UNAVAILABLE");
+      const reply = await forwarder.forwardToEngine(
+        {
+          sessionId,
+          method,
+          params,
+          requestId: randomUUID(),
+          deadlineAt: isoDate(Math.min(session.leaseExpiresAt, now() + Math.min(5000, sessionRpcTimeoutMs))),
+        },
+        false,
+      );
+      if (reply.type !== "response") throw new Error("CREDENTIAL_UNAVAILABLE");
+      return reply.result;
     },
     rpc: (body, caller, authority, receivedAt) => forwarder.executeRpc(body, receivedAt ?? now(), caller, authority),
     revokePrincipal: principalId => grants.revokePrincipal(principalId),

@@ -1,0 +1,13 @@
+[
+  {
+    "id": 1, "priority": 1, "action": { "type": "block" },
+    "condition": { "requestMethods": ["post"], "resourceTypes": ["main_frame", "sub_frame"] }
+  },
+  {
+    "id": 2, "priority": 2, "action": { "type": "allow" },
+    "condition": {
+      "urlFilter": "|https://login.example.test/session|", "isUrlFilterCaseSensitive": true,
+      "requestMethods": ["post"], "resourceTypes": ["main_frame"]
+    }
+  }
+]

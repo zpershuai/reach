@@ -382,7 +382,7 @@ test("schema 6 pending withdrawals survive migration, free all slots and yield t
       db.select({ engineId, name: packages[index].name, revision: packages[index].revision, generation });
     target(original, 0, 0);
     original.select({ engineId, name: "demo-0", revision: null, generation: 1 });
-    store.db.exec("DROP TABLE skill_managed_copies; PRAGMA user_version=6;");
+    store.db.exec("DROP TRIGGER credential_admin_invalid; DROP TRIGGER credential_client_removed; DROP TRIGGER credential_client_revoked; DROP TABLE credential_assignments; DROP TABLE skill_managed_copies; PRAGMA user_version=6;");
     store.close();
     store = new ConsoleStore(dir);
     const skills = new SkillStore(store);

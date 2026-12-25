@@ -1,8 +1,8 @@
 import { createInterface } from "node:readline";
 import type { ConnectorConfig, DeviceConfig } from "./config.js";
 import { GatewayHttpError, HttpGatewayClient, SessionReplacedError, type GatewayClient, type ReadySession } from "./gateway.js";
-import { deviceScopedTools, deviceTools, staticDeviceScopedTools } from "./tools.js";
-import { MCP_VERSION } from "./version.js";
+import { credentialTools, deviceScopedTools, deviceTools, staticDeviceScopedTools } from "./tools.js";
+import { BUNDLED_MCP, MCP_VERSION } from "./version.js";
 
 export { MCP_PROTOCOL_VERSION, type JsonRpcRequest } from "./protocol.js";
 export { toolError, toolText } from "./result.js";
@@ -65,6 +65,8 @@ export class McpServer {
     let tools = deviceTools();
     if (this.config.toolMode === "static") tools = [...deviceTools(), ...staticDeviceScopedTools()];
     else if (this.selected && !this.selected.uncertain) tools = [...deviceTools(), ...deviceScopedTools()];
+    if (BUNDLED_MCP && this.selected?.session.credentialVault && !this.selected.uncertain)
+      tools = [...tools, ...credentialTools(this.config.toolMode === "static")];
     if (!scoped && this.config.toolMode === "static") return tools;
     const methods = new Set(this.selected?.session.methods ?? []);
     return tools.filter(tool => {
@@ -78,6 +80,33 @@ export class McpServer {
     if (typeof params !== "object" || params === null) return toolError("tools/call params must be an object");
     const call = params as Record<string, unknown>;
     if (typeof call.name !== "string") return toolError("tools/call requires a tool name");
+    if (BUNDLED_MCP && call.name.startsWith("credential.")) {
+      const { actions, actionSchemas, credentialReply } = await import("./credential.js");
+      const action = actions.find(a => call.name === "credential." + a);
+      if (!action) return toolError("INVALID_PARAMS");
+      const selected = this.selected;
+      if (!selected || selected.uncertain || !selected.gateway.credential) return toolError("CREDENTIAL_UNAVAILABLE");
+      if (!call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments))
+        return toolError("INVALID_PARAMS");
+      const { deviceId, ...params } = call.arguments as Record<string, unknown>;
+      if (this.config.toolMode === "static" ? deviceId !== selected.device.id : deviceId !== undefined)
+        return toolError("INVALID_PARAMS");
+      if (!actionSchemas[action].safeParse(params).success) return toolError("INVALID_PARAMS");
+      try {
+        const fresh = await selected.gateway.status();
+        if (fresh.status !== "ready" || fresh.sessionId !== selected.session.sessionId || !fresh.credentialVault) {
+          selected.session.credentialVault = false;
+          this.pendingToolListChange = true;
+          return toolError("CREDENTIAL_UNAVAILABLE");
+        }
+        selected.session = fresh;
+        if (action === "request") await this.renewIfNeeded(selected);
+        const reply = await selected.gateway.credential(action, params);
+        return credentialReply(action, params, reply);
+      } catch {
+        return toolError("CREDENTIAL_UNAVAILABLE");
+      }
+    }
     switch (call.name) {
       case "list_devices":
         return this.listDevices();
@@ -210,7 +239,7 @@ export class McpServer {
       if (previous?.device.id === device.id && !previous.uncertain) {
         const status = await previous.gateway.status();
         if (status.status === "ready" && status.sessionId === previous.session.sessionId) {
-          if (scopedCredential(device) && JSON.stringify(previous.session.methods) !== JSON.stringify(status.methods)) this.pendingToolListChange = true;
+          if ((BUNDLED_MCP && previous.session.credentialVault !== status.credentialVault) || scopedCredential(device) && JSON.stringify(previous.session.methods) !== JSON.stringify(status.methods)) this.pendingToolListChange = true;
           previous.session = status;
           return previous;
         }
@@ -222,7 +251,7 @@ export class McpServer {
       this.selected = { device, gateway, session: {}, uncertain: true };
       const session = await gateway.openAndWait();
       this.selected = { device, gateway, session };
-      if (announce || scopedCredential(device)) this.pendingToolListChange = true;
+      if (announce || scopedCredential(device) || (BUNDLED_MCP && session.credentialVault)) this.pendingToolListChange = true;
       return this.selected;
     } catch (cause) {
       await this.releaseAfterFailure();
@@ -280,7 +309,7 @@ export class McpServer {
   }
 
   private clearSelection(): void {
-    if (this.selected && (this.config.toolMode === "dynamic" || scopedCredential(this.selected.device))) this.pendingToolListChange = true;
+    if (this.selected && (this.config.toolMode === "dynamic" || scopedCredential(this.selected.device) || (BUNDLED_MCP && this.selected.session.credentialVault))) this.pendingToolListChange = true;
     this.selected = undefined;
   }
 
@@ -288,7 +317,7 @@ export class McpServer {
   private async releaseAfterFailure(): Promise<boolean> {
     const selected = this.selected;
     if (!selected) return true;
-    if (!selected.uncertain && (this.config.toolMode === "dynamic" || scopedCredential(selected.device))) this.pendingToolListChange = true;
+    if (!selected.uncertain && (this.config.toolMode === "dynamic" || scopedCredential(selected.device) || (BUNDLED_MCP && selected.session.credentialVault))) this.pendingToolListChange = true;
     selected.uncertain = true;
     try {
       await selected.gateway.close();

@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/reach-rpc"]
+members = ["crates/reach-rpc", "crates/reach-consumer"]
 resolver = "2"

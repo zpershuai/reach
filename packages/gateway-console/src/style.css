@@ -490,3 +490,19 @@ pre.command { margin: 0; padding: 12px; border-radius: 8px; background: var(--su
 .users-table td b { margin-right: 6px; }
 .users-table .row-actions { display: flex; gap: 6px; flex-wrap: nowrap; }
 .users-table tr.muted-row td { color: var(--faint); }
+
+.vault-panel { margin: 1rem 0; padding: 1rem; border: 1px solid var(--line); border-radius: .75rem; }
+.vault-panel summary { cursor: pointer; font-weight: 600; }
+.vault-form, .vault-row { display: grid; gap: .8rem; margin-top: 1rem; align-items: end; }
+.vault-form { grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); }
+.vault-form label { display: grid; gap: .35rem; min-width: 0; }
+.vault-form :is(input,select) { min-width: 0; width: 100%; }
+.vault-row { overflow-wrap: anywhere; padding-block: .8rem; border-bottom: 1px solid var(--line); }
+.vault-row button { justify-self: start; }
+
+.vault-approval { max-width: 38rem; margin: 4vh auto; padding: 1.5rem; overflow-wrap: anywhere; }
+.vault-approval dt { font-weight: 600; margin-top: .8rem; }
+.vault-approval dd { margin: .25rem 0; font-family: monospace; }
+.vault-approval input { display: block; width: 100%; margin-block: .6rem 1rem; }
+.vault-approval .btn { margin-right: .75rem; }
+.vault-approval > a { display: block; margin-top: 1.5rem; }

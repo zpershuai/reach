@@ -85,3 +85,22 @@ export function staticDeviceScopedTools(): readonly Record<string, unknown>[] {
     };
   });
 }
+
+export function credentialTools(withDevice: boolean) {
+  const definitions = {
+    request: [
+      "Request private approval for one registered operation. Present approvalUrl to the user. Never ask for a secret in chat.",
+      ["consumerId", "operation", "target"],
+    ],
+    status: ["Check an owned authorization after approval or an uncertain result.", ["authorizationId"]],
+    cancel: ["Cancel an unclaimed request. A prior claim may already have completed.", ["authorizationId"]],
+    invoke: [
+      "Use one approved handle. Check status after timeout and never replay automatically.",
+      ["authorizationId", "handle"],
+    ],
+  } as const;
+  return Object.entries(definitions).map(([action, [description, fields]]) => {
+    const keys = [...(withDevice ? ["deviceId"] : []), ...fields];
+    return tool("credential." + action, description, object(Object.fromEntries(keys.map(k => [k, string(k)])), keys));
+  });
+}

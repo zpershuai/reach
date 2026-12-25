@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { credentialMethods } from "./credential-contract.js";
+import { createHash,generateKeyPairSync,randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -24,7 +25,7 @@ const demoInventory = [demoKey, { ...demoKey, source: "managed" }].map(k => ({ .
 const owner = "c".repeat(48);
 const engineTokens = { "engine-a": "e".repeat(48), "engine-b": "f".repeat(48) };
 
-async function fixture(options: { realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
+async function fixture(options: { vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
   // macOS can alias TMPDIR through /var. Engine skill roots must be canonical.
   const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "reach-scoped-clients-"));
   let now = Date.now();
@@ -43,7 +44,7 @@ async function fixture(options: { realClock?: boolean; skills?: boolean; holdSki
     otherExecutor: access.create("Other executor fixture", now + 60_000, [{ engineId: "engine-a", workspace: "scripts", read: false, write: false, execute: true }]),
   };
   access.close(); store.close();
-  const gateway = createGateway({ logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
+  const gateway = createGateway({ credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
     authentication: { controllerToken: owner, engineToken: engineTokens["engine-a"], engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: engineTokens["engine-b"] }],
     console: { dataDir: directory, publicOrigin: "https://gateway.example.com", setupToken: "fixture-setup", trustedProxies: [], retentionDays: 30 },
@@ -92,6 +93,18 @@ async function fixture(options: { realClock?: boolean; skills?: boolean; holdSki
         const method = message.method === "tool.call" ? message.params.name : message.method;
         const params = message.method === "tool.call" ? message.params.arguments : message.params;
         let result: Record<string, unknown> = { content: "fixture", revision: "a".repeat(64) };
+        if (method === "credential.prepare")
+          result = !params.payload
+            ? { authorizationId: params.scope.authorizationId, epoch: "33".repeat(32) }
+            : {
+                authorizationId: params.scope.authorizationId,
+                recipient: "11".repeat(32),
+                challenge: "22".repeat(32),
+                record: "",
+                canSave: false,
+              };
+        if (method === "credential.revoke")
+          result = { authorizationId: params.scope.authorizationId, state: "cancelled", outcome: "none", retention: "none" };
         if (method === "skill.list") result = { skills: demoInventory };
         if (method === "skill.get") result = { ...demoKey, content: "private body", references: ["references/a"] };
         if (method === "skill.read_file") result = { ...demoKey, content: "private ref", path: "references/a" };
@@ -111,7 +124,7 @@ async function fixture(options: { realClock?: boolean; skills?: boolean; holdSki
       }
     });
     socket.send(JSON.stringify({ type: "session.ready", protocol: "reach-rpc", version: "1.0", sessionId: lease.sessionId, engineId, engineVersion: "1.2.3",
-      workspaces: ["docs", "private", "scripts"], processWorkspaces: ["scripts"], methods: [...(options.skills ? ["skill.list", "skill.get", "skill.read_file"] : []), "fs.read", "fs.write", "fs.edit", "process.run", "process.status", "process.logs", "process.stop"] }));
+      workspaces: ["docs", "private", "scripts"], processWorkspaces: ["scripts"], methods: [...(options.vault ? credentialMethods : []), ...(options.skills ? ["skill.list", "skill.get", "skill.read_file"] : []), "fs.read", "fs.write", "fs.edit", "process.run", "process.status", "process.logs", "process.stop"] }));
     await waitFor(async () => (await status(owner, engineId)).status === "ready");
     return socket;
   };
@@ -874,5 +887,185 @@ test("cached HTTP skill calls audit scoped denials without waking an Engine", as
     assert(!JSON.stringify(denied).includes("private.txt"));
   } finally {
     await f.close();
+  }
+});
+
+test("credential internals reject both direct and wrapped controller requests", async () => {
+  const f = await fixture();
+  try {
+    await f.post(owner, "/session/open", { sessionId: "owned" });
+    await f.engine();
+    for (const method of [
+      "credential.prepare",
+      "credential.deposit",
+      "credential.invoke",
+      "credential.status",
+      "credential.revoke",
+    ]) {
+      for (const [name, params] of [
+        [method, {}],
+        ["tool.call", { name: method, arguments: {} }],
+      ] as const) {
+        const result = (await (await f.rpc(owner, name, params)).json()) as { error: { code: string } };
+        assert.equal(result.error.code, "PERMISSION_DENIED");
+      }
+    }
+    assert.equal(f.forwarded.length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+const login = { consumerId: "synthetic", operation: "login", target: "https://login.example.test/" };
+async function assignLogin(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.setup();
+  await f.consoleCall("vault/assignments", {
+    ...login,
+    principalId: f.clients.reader.client.id,
+    engineId: "engine-a",
+    approverId: 1,
+    revision: "aa".repeat(32),
+    keyId: createHash("sha256").update(Buffer.alloc(32, 17)).digest("hex"),
+  });
+}
+test("credential HTTP tools filter, reject secrets, handle cold and busy devices and cancel once", async () => {
+  const f = await fixture({ vault: true });
+  try {
+    await assignLogin(f);
+    const client = await f.mcp(f.clients.reader.token);
+    const other = await f.mcp(f.clients.other.token);
+    assert.doesNotMatch(await (await other.request("tools/list")).text(), /credential_request/);
+    const catalog = await (await client.request("tools/list")).text();
+    for (const action of ["request", "cancel", "status", "invoke"]) assert.ok(catalog.includes("credential_" + action));
+    const call = async (action: string, args: unknown) =>
+      ((await (await client.tool("credential_" + action, { deviceId: "engine-a", ...(args as object) })).json()) as any)
+        .result.content[0].text;
+    assert.equal(await call("request", { ...login, password: "private-sentinel" }), "INVALID_PARAMS");
+    assert.equal((await f.status(owner)).status, "none");
+    for (const action of ["status", "cancel", "invoke"]) {
+      const args = { authorizationId: "ab".repeat(32), ...(action === "invoke" ? { handle: "cd".repeat(32) } : {}) };
+      assert.equal(await call(action, args), "CREDENTIAL_NOT_FOUND");
+      assert.equal((await f.status(owner)).status, "none");
+    }
+    assert.equal(JSON.parse(await call("request", login)).status, "connecting");
+    await f.engine();
+    const busy = await f.mcp(f.clients.reader.token);
+    assert.match(await (await busy.tool("credential_request", { deviceId: "engine-a", ...login })).text(), /ENGINE_BUSY/);
+    const { authorizationId, approvalUrl } = JSON.parse(await call("request", login));
+    assert.ok(approvalUrl.startsWith("https://gateway.example.com/console/#vault/"));
+    assert.equal(JSON.parse(await call("status", { authorizationId })).state, "requested");
+    for (let i = 0; i < 2; i++) assert.equal(JSON.parse(await call("cancel", { authorizationId })).state, "cancelled");
+    assert.deepEqual(
+      f.forwarded.map(c => c.method),
+      ["credential.prepare", "credential.prepare", "credential.revoke"],
+    );
+  } finally {
+    await f.close();
+  }
+});
+test("credential stdio tools use the selected authorized session and remove stale access", async () => {
+  const f = await fixture({ vault: true });
+  const replies: Record<string, any>[] = [];
+  const devices = [{ id: "fixture", engineId: "engine-a", gatewayUrl: f.url, controllerToken: f.clients.reader.token }];
+  const server = new McpServer(
+    { devices, toolMode: "static", readyTimeoutMs: 2000, readyPollMs: 5, renewSkewMs: 60000, requestTimeoutMs: 2000 },
+    m => replies.push(m),
+  );
+  let seq = 0;
+  async function tool(name?: string, args: object = {}) {
+    const id = ++seq;
+    await server.receive({
+      jsonrpc: "2.0",
+      id,
+      method: name ? "tools/call" : "tools/list",
+      params: name ? { name, arguments: { deviceId: "fixture", ...args } } : {},
+    });
+    const result = replies.find(r => r.id === id)!.result;
+    return name ? result.content[0].text : JSON.stringify(result.tools);
+  }
+  try {
+    await assignLogin(f);
+    await server.receive({ jsonrpc: "2.0", id: 0, method: "initialize" });
+    assert.doesNotMatch(await tool(), /credential.request/);
+    const selecting = tool("pick_device");
+    await f.waitFor(async () => (await f.status(owner)).status === "wanted");
+    await f.engine();
+    await selecting;
+    assert.match(await tool(), /credential.request/);
+    assert.equal(await tool("credential.request", { ...login, password: "private-sentinel" }), "INVALID_PARAMS");
+    const { authorizationId } = JSON.parse(await tool("credential.request", login));
+    assert.equal(JSON.parse(await tool("credential.status", { authorizationId })).state, "requested");
+    assert.equal(JSON.parse(await tool("credential.cancel", { authorizationId })).state, "cancelled");
+    const [a] = (await f.consoleCall("vault/assignments")).assignments;
+    await f.consoleCall("vault/assignments", { id: a.id }, "DELETE");
+    assert.equal(await tool("credential.request", login), "CREDENTIAL_UNAVAILABLE");
+    assert.doesNotMatch(await tool(), /credential.request/);
+    assert.deepEqual(
+      f.forwarded.map(c => c.method),
+      ["credential.prepare", "credential.prepare", "credential.revoke"],
+    );
+  } finally {
+    await server.shutdown().catch(() => {});
+    await f.close();
+  }
+});
+
+test("credential approval survives OAuth refresh but not a policy change", async () => {
+  let bearer = "Bearer old",
+    policyRevision = 1,
+    current: (() => boolean) | undefined;
+  const access = {
+    authenticate: () => undefined,
+    get: () => ({ policyRevision, revokedAt: null, legacyGlobal: true }),
+  } as unknown as ClientAccess;
+  const vault = {
+    call: async (route: import("./credential-coordinator.js").CredentialRoute) => {
+      current = route.current;
+      return { state: "requested" };
+    },
+  } as unknown as import("./credential-coordinator.js").CredentialCoordinator;
+  const auth = new ClientAuthorization(
+    access,
+    owner,
+    header => (header === bearer ? { id: "example" } : undefined),
+    undefined,
+    undefined,
+    vault,
+  );
+  let state: EngineStatus = { status: "none", engineVersion: null };
+  const api = {
+    status: () => state,
+    open: (sessionId: string) => {
+      state = {
+        status: "ready",
+        engineVersion: null,
+        sessionId,
+        leaseExpiresAt: new Date(Date.now() + 60000).toISOString(),
+      };
+      return { statusCode: 200, payload: { sessionId } };
+    },
+    forwardCredential: async () => ({}),
+    renew: () => ({ statusCode: 200, payload: {} }),
+    close: () => ({ statusCode: 200, payload: {} }),
+    grant: () => ({ statusCode: 200, payload: {} }),
+    rpc: async () => ({ statusCode: 200, payload: {} }),
+  } as EngineApi;
+  try {
+    const old = auth.authenticate(bearer, false)!;
+    const facade = auth.bind("engine-a", api, old.id);
+    auth.run(old, () => facade.open("session-a"));
+    const call = () => facade.credentials!.call("request", login, { type: "controller", verified: false, label: "test" });
+    await auth.run(old, call);
+    const original = current!;
+    assert.ok(original());
+    bearer = "Bearer new";
+    assert.throws(() => auth.run(old, call));
+    assert.equal(auth.authenticate("Bearer old", false), undefined);
+    await auth.run(auth.authenticate(bearer, false)!, call);
+    assert.ok(original());
+    policyRevision++;
+    assert.equal(original(), false);
+  } finally {
+    auth.close();
   }
 });

@@ -78,3 +78,18 @@ Tokens are at least 32 characters and are compared in constant time. Delegated/O
 ## Roadmap
 
 - Optional human approval for mutations
+
+## Credential Vault trust boundary
+
+The optional [credential protocol](docs/reference/protocol.md#credential-vault) requires a separate assignment and a fresh decision for every use. No existing grant, OAuth approval, global role, Skill, script or possession of an approval URL is sufficient. Leave it disabled on shared-account or unisolated installations.
+
+| Owner | Protected material | Enrollment and rotation |
+| --- | --- | --- |
+| Gateway operator | Dedicated command signing private key outside workspaces | Verify and pin its public key locally. Disable requests and invalidate outstanding grants before replacing the pin. |
+| Local operator | Protected registry of Consumer identity, executable revision, target policy and public keys | Enroll independently of client requests. Remove the registration before replacing an adapter. Reconfirm the recipient fingerprint out of band with the assigning console admin. |
+| Isolated Consumer | Recipient decryption and local authentication private keys, protected storage session and saved records | Generate keys under its own account. Revoke saved generations before retiring keys. Require new enrollment, new assignment and fresh consent after rotation. |
+| Designated console admin | Console authentication factors and transient application input | Review the actual requester, device, Consumer, operation, destination and storage choice in a trusted HTTPS browser. Never enter a credential in a tool or chat. |
+
+The Gateway serves the approval code and signs decisions. A compromised Gateway, browser, local administrator, Consumer or destination can compromise this flow. The Engine and isolated vault verify signed scope and route ciphertext. They need no recipient private key. Keep the browser profile, service sockets and keyring inaccessible to workspace scripts. The separate service account is essential even for one-time use.
+
+Revocation prevents further admission. A claim that already won can still complete. Check status after transport loss and never retry automatically. Revoking an authorization leaves an explicitly saved credential in place. Revoke saved items locally before uninstalling. Keep opaque references, approval links and all test reports private.

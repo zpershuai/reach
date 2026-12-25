@@ -125,6 +125,8 @@ export class ClientAccess {
     this.write("DELETE FROM client_permissions WHERE principal_id=?").run(principalId);
     const insert = this.write("INSERT INTO client_permissions (principal_id,engine_id,workspace,can_read,can_write,can_execute) VALUES (?,?,?,?,?,?)");
     for (const permission of permissions) insert.run(principalId, permission.engineId, permission.workspace, Number(permission.read), Number(permission.write), Number(permission.execute));
+    this.write(`DELETE FROM credential_assignments WHERE principal_id=? AND engine_id NOT IN
+      (SELECT engine_id FROM client_permissions WHERE principal_id=? AND (can_read OR can_write OR can_execute))`).run(principalId, principalId);
     this.write(`DELETE FROM client_skills WHERE principal_id=? AND engine_id NOT IN
       (SELECT engine_id FROM client_permissions WHERE principal_id=? AND (can_read OR can_write OR can_execute))`).run(principalId, principalId);
   }
@@ -160,6 +162,7 @@ export class ClientAccess {
         ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,revoked_at=NULL,policy_revision=policy_revision+1,legacy_global=0,review_required=0`)
         .run(id, clientId, this.validateName(name), this.now());
       this.write("DELETE FROM client_skills WHERE principal_id=?").run(id);
+      this.write("DELETE FROM credential_assignments WHERE principal_id=?").run(id);
       this.writePermissions(id, permissions);
     });
     this.changed(id, "policy");
@@ -169,6 +172,7 @@ export class ClientAccess {
   invalidateOAuth(clientId: string): void {
     const id = `oauth:${clientId}`;
     this.write("DELETE FROM client_skills WHERE principal_id=?").run(id);
+    this.write("DELETE FROM credential_assignments WHERE principal_id=?").run(id);
     this.write("UPDATE client_principals SET policy_revision=policy_revision+1 WHERE id=?").run(id);
     this.changed(id, "revocation");
   }
@@ -277,10 +281,13 @@ export class ClientAccess {
   }
 
   expire(): void {
-    const ids = this.store.db.prepare("SELECT principal_id FROM client_credentials WHERE revoked_at IS NULL AND expires_at<=?").all(this.now());
-    this.store.transaction(() => {
-      this.write("UPDATE client_credentials SET revoked_at=? WHERE revoked_at IS NULL AND expires_at<=?").run(this.now(), this.now());
-      for (const row of ids) this.write("UPDATE client_principals SET policy_revision=policy_revision+1 WHERE id=?").run(row.principal_id);
+    const now = this.now();
+    // Notify exactly the credentials this transaction revoked, even at a timer boundary.
+    const ids = this.store.transaction(() => {
+      const expired = this.write(`UPDATE client_credentials SET revoked_at=?
+        WHERE revoked_at IS NULL AND expires_at<=? RETURNING principal_id`).all(now, now);
+      for (const row of expired) this.write("UPDATE client_principals SET policy_revision=policy_revision+1 WHERE id=?").run(row.principal_id);
+      return expired;
     });
     for (const row of ids) this.changed(String(row.principal_id), "expiry");
     this.scheduleExpiry();

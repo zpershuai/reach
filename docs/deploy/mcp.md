@@ -237,3 +237,24 @@ HTTP `session_close` retains `closedDeviceId` and returns `closed`/`owned`: true
 ## Device skills
 
 On HTTP call `list_skills({deviceId:"engine-a"})`. If connecting, poll device_status and repeat the list. Select a summary and pass its source, name and revision with the same deviceId to `get_skill`. For a path listed in references, pass the same fields plus path to `read_skill_file`. Refresh the list on revision conflict. After revocation a cached call cannot read the body. Use `skill.list`, `skill.get` and `skill.read_file` over stdio. Select a device with list_workspaces first. Static mode requires deviceId for each call. Dynamic mode uses the selection. Instructions never authorize file writes or process execution.
+
+## Private credential approval
+
+Launch the Gateway-bundled stdio server with `node packages/reach-rpc/dist/mcp/stdio.js` after building the RPC package. It reads the same private REACH_MCP_DEVICES_FILE as the standalone Connector. The standalone distribution keeps its existing tool catalog.
+
+Only explicitly assigned principals see these tools. Use HTTP names below. With bundled stdio select the device first, use dotted names such as `credential.request`, and omit deviceId in dynamic mode. Use the same session throughout.
+
+1. Call `credential_request({deviceId:"engine-a",consumerId:"synthetic",operation:"login",target:"https://login.example.test/"})`. Wait for a compatible ready device if still connecting. The response contains authorizationId, state, expiresAt and approvalUrl. Hand the HTTPS URL privately to the designated approver. Verify the console origin independently. Never request a password in chat or put one into a tool argument.
+2. Call `credential_status({deviceId:"engine-a",authorizationId})`. Only a granted response contains a handle. Keep the link, ID and handle out of logs.
+3. Call `credential_invoke({deviceId:"engine-a",authorizationId,handle})` once. Poll status for a receipt. A claim does not confirm login. Check outcome and retention separately.
+4. To withdraw unused authority call `credential_cancel({deviceId:"engine-a",authorizationId})`. Only cancelled confirms cancellation. A claimed operation may complete. On timeout or unknown, check status and verify the target independently. Never automatically repeat an invocation. A replacement session needs fresh approval.
+
+### Operator and approver checklist
+
+Use the [Linux enrollment procedure](../reference/protocol.md#credential-vault) and review the [trust boundary](../../SECURITY.md#credential-vault-trust-boundary). Run the Gateway with authentication and an HTTPS public console origin. As its service account, generate a separate signing key outside workspaces with `(umask 077 && openssl genpkey -algorithm Ed25519 -out "$KEY_FILE")`. Set REACH_VAULT_SIGNING_KEY_FILE to this file. Pin the raw 32-byte Ed25519 public key as lowercase hex on the device. Never provision the private key there.
+
+In the console client settings, assign the principal, device, registered adapter, executable digest, recipient fingerprint, operation, target and approver. Verify both digests directly with the device operator. The designated admin opens the link in a trusted browser and signs in. Complete any console password challenge first. Verify all displayed fields. Deny an unexpected request. For one use enter the application password only on this approval screen and approve before the deadline. Closing the page leaves the request unapproved. Reopen the original link if the review expires while the request is pending. A fresh review invalidates older forms.
+
+Rehearse on a disposable Linux host with `bash scripts/test-credential-linux.sh`. The fixture uses local loopback inside an offline container, separate service identities and synthetic values. It checks denial, one-use approval, replay refusal, and a receipt with retention set to none. Use verified HTTPS outside this fixture.
+
+When the isolated store is available, the approver may explicitly save for one hour or approve one use of a matching saved credential. Each use still requires a new request and approval. Saving happens before login. Failed storage prevents login. To revoke saved records follow [local removal](../reference/protocol.md#private-retention-on-linux). Cancelling a request alone leaves saved records intact.

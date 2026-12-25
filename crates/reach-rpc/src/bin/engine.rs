@@ -49,6 +49,23 @@ fn main() {
     .with_hardware(hardware);
     #[allow(unused_mut)]
     let mut registry = default_registry();
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var_os("REACH_VAULT_REGISTRY").is_some() {
+        eprintln!("CREDENTIAL_PLATFORM_UNSUPPORTED");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("REACH_VAULT_REGISTRY") {
+        if reach_rpc::credential::engine::register(
+            &mut registry,
+            std::path::Path::new(&path),
+            &config.engine_id,
+        )
+        .is_err()
+        {
+            eprintln!("CREDENTIAL_CONFIGURATION_INVALID");
+            std::process::exit(1);
+        }
+    }
     let roots = reach_rpc::skills::Roots::configured();
     if roots.validate(&config.workspaces).is_err() {
         eprintln!("CONFIGURATION_INVALID: check skill directories");

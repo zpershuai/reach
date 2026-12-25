@@ -121,3 +121,7 @@ Isolated `client-policy.test.ts`, `client-access.test.ts`, `client-authorization
 ## Skill assignments
 
 Use a separate delegated or OAuth identity per client. In Clients choose a visible Engine, source, name and exact revision. Only active matching copies are readable. Stale assignments remain visible to administrators. With no active assignment on a device, a scoped client receives `SKILL_NOT_FOUND` even on `skill.list`. HTTP MCP hides skill tools when no visible device has an active assignment. A device needs at least one existing workspace permission. File and execution rights remain independent. Reassign after updates. Rotation preserves assignments, revocation or new OAuth consent clears them. A shared Owner token, trusted loopback and legacy-global identities have global access. Managed removal blocks reads before disk cleanup. Revocation cannot retract previously delivered instructions.
+
+### Optional credential assignments
+
+Schema 8 adds empty, administrator-managed assignments. Upgrade the console and Gateway together. Test existing file, process and Skill operations with the signing key unset. Enable the Engine registry and Gateway signing key only after separate Consumer enrollment. Before rollback disable new requests, cancel live requests, end the affected sessions and [remove protected records](../reference/protocol.md#private-retention-on-linux). Keep a private copy of the updated audit history before restoring the matching pre-upgrade database and binary. Never transfer live authorization IDs or handles to the restored installation.

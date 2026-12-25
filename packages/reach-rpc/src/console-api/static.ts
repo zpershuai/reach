@@ -7,6 +7,7 @@ import { sendJson } from "./http.js";
 
 export function securityHeaders(response: ServerResponse): void {
   response.setHeader("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'");
+  response.setHeader("x-frame-options","DENY");
   response.setHeader("x-content-type-options", "nosniff");
   response.setHeader("referrer-policy", "no-referrer");
 }

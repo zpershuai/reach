@@ -1,3 +1,4 @@
+import { useVaultLocator, VaultApproval } from "./VaultApproval";
 import type { Snapshot } from "./types";
 import { formatNumber } from "./ui";
 import { LanguageToggle } from "./LanguageToggle";
@@ -85,6 +86,7 @@ function ThemeToggle({
 }
 
 export function App() {
+  const locator = useVaultLocator();
   const { t, lang } = useT();
   const [identity, setIdentity] = useState<{
     authenticated: boolean;
@@ -162,10 +164,10 @@ export function App() {
     };
   }, []);
   useEffect(() => {
-    if (identity?.authenticated)
+    if (identity?.authenticated && !locator)
       void consoleStore.start().catch((error) => setError(error));
     else consoleStore.stop();
-  }, [identity?.authenticated]);
+  }, [identity?.authenticated, locator]);
   const theme = (isAdmin ? undefined : ownTheme) ?? state.snapshot?.settings.theme ?? "system";
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -203,6 +205,7 @@ export function App() {
         onAuthenticated={() => void loadIdentity()}
       />
     );
+  if (locator) return <VaultApproval key={locator} locator={locator} />;
   const snapshot = state.snapshot;
   const title = visibleNavigation.find((item) => item[0] === section)?.[1];
   const counts: Record<string, string | undefined> = {
