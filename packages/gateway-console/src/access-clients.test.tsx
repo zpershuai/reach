@@ -282,6 +282,7 @@ const automatic: AccessClient = {
 
 it("explains automatic access and only replaces it after sensitive confirmation", async () => {
   vi.mocked(api).mockResolvedValue({ clients: [automatic] });
+  const clientPath = `access-clients/${encodeURIComponent(automatic.id)}`;
   const user = userEvent.setup();
   const confirm = vi.fn(sensitive);
   render(<AccessClients engines={[engine]} sensitive={confirm} />);
@@ -298,13 +299,13 @@ it("explains automatic access and only replaces it after sensitive confirmation"
   await user.type(screen.getByLabelText("Workspace"), "docs");
   await user.click(screen.getByRole("checkbox", { name: "read" }));
   await click("Confirm change");
-  expect(api).toHaveBeenCalledWith("access-clients/oauth%3Afixture/policy", { permissions: client.permissions }, "PATCH");
+  expect(api).toHaveBeenCalledWith(`${clientPath}/policy`, { permissions: client.permissions }, "PATCH");
   await click("Edit permissions");
   await click("Confirm change");
-  expect(api).toHaveBeenCalledWith("access-clients/oauth%3Afixture/policy", { permissions: [] }, "PATCH");
+  expect(api).toHaveBeenCalledWith(`${clientPath}/policy`, { permissions: [] }, "PATCH");
   await click("Revoke identity");
   await click("Confirm change");
-  expect(api).toHaveBeenCalledWith("access-clients/oauth%3Afixture", undefined, "DELETE");
+  expect(api).toHaveBeenCalledWith(clientPath, undefined, "DELETE");
   expect(confirm).toHaveBeenCalledTimes(3);
 });
 
