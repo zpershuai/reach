@@ -459,6 +459,12 @@ async function integration() {
     if (fault.mode !== "normal") {
       assert.equal(fault.dropped - before.dropped, 1);
       assert.equal(fault.confirms - before.confirms, 1);
+      const records = gateway.events.replay(0);
+      const deposit = records.findLast(event => event.action === "vault.deposit");
+      assert.equal(deposit.code, "VAULT_ACK_TIMEOUT");
+      assert.ok(deposit.operationRef && deposit.hopRef);
+      assert.ok(records.some(event => event.method === "credential.request" && event.operationRef === deposit.operationRef));
+      assert.ok(records.some(event => event.action === "vault.confirm" && event.operationRef === deposit.operationRef && event.hopRef !== deposit.hopRef));
       assert.equal(fault.invokes, before.invokes);
       if (["one-way", "two-way"].includes(fault.mode)) {
         assert.equal(decision.state, "unknown");
@@ -582,6 +588,12 @@ async function integration() {
     await http("session_close", {});
     await rpc("initialize");
     await local("pick_device", {});
+    if (!browser && !process.argv.includes("--compat")) {
+      fault.mode = "lost";
+      await exercise(local, "credential.");
+      fault.mode = "normal";
+      console.log("stdio lost deposit reply confirmed without replay");
+    }
     await exercise(local, "credential.", "cancel");
     await exercise(local, "credential.");
     await exercise(local, "credential.", "reuse");

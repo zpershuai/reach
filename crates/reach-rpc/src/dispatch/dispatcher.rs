@@ -61,6 +61,17 @@ impl SessionDispatcher {
         envelope: &RequestEnvelope,
         now_ms: i64,
     ) -> Result<Value, String> {
+        let trace = crate::runtime::diagnostics::Trace::new(envelope);
+        self.dispatch_traced(session, envelope, now_ms, &trace)
+    }
+
+    pub(crate) fn dispatch_traced(
+        &mut self,
+        session: &mut SessionContext<'_>,
+        envelope: &RequestEnvelope,
+        now_ms: i64,
+        trace: &crate::runtime::diagnostics::Trace,
+    ) -> Result<Value, String> {
         // 1. Session binding.
         if envelope.session_id != self.session_id {
             return Err(INVALID_PARAMS.to_owned());
@@ -81,11 +92,13 @@ impl SessionDispatcher {
             let expiry = crate::runtime::transports::rfc3339_to_epoch_millis(expiry)
                 .map_err(|_| INVALID_PARAMS.to_owned())?;
             if expiry <= now_ms {
+                trace.record("queue", "deadline_exceeded");
                 return Err(DEADLINE_EXCEEDED.to_owned());
             }
             budget = budget.min(Duration::from_millis(expiry.saturating_sub(now_ms) as u64));
         }
         if budget.is_zero() {
+            trace.record("queue", "deadline_exceeded");
             return Err(DEADLINE_EXCEEDED.to_owned());
         }
         // 5. Canonicalize a single-level `tool.call` before authorization.
@@ -106,7 +119,10 @@ impl SessionDispatcher {
                 session.lease_expires_at_ms,
                 now_ms,
             )
-            .map_err(|error| error.code)?;
+            .map_err(|error| {
+                trace.record("authorization", "denied");
+                error.code
+            })?;
             (
                 crate::AuthorizationContext {
                     access: crate::AccessClass::Credential,
@@ -116,8 +132,10 @@ impl SessionDispatcher {
             )
         } else {
             (
-                authorize(tool.descriptor(), envelope.permission.as_ref())
-                    .map_err(|error| error.code)?,
+                authorize(tool.descriptor(), envelope.permission.as_ref()).map_err(|error| {
+                    trace.record("authorization", "denied");
+                    error.code
+                })?,
                 None,
             )
         };
@@ -129,10 +147,13 @@ impl SessionDispatcher {
         // Never restart the budget after validation or authorization.
         let deadline = started + budget;
         if Instant::now() >= deadline {
+            trace.record("queue", "deadline_exceeded");
             return Err(DEADLINE_EXCEEDED.to_owned());
         }
         // 8. Serial execution with an authorized invocation context.
+        trace.record("authorization", "allowed");
         let mut context = InvocationContext {
+            trace: Some(trace),
             #[cfg(target_os = "linux")]
             vault_socket: credential.is_some().then_some(&mut session.vault_socket),
             credential,
@@ -144,7 +165,16 @@ impl SessionDispatcher {
             write_claimed: auth.write_claimed,
             session_id: &self.session_id,
         };
+        trace.record("execution", "started");
         let result = tool.execute(&mut context).map_err(|error| error.code);
+        trace.record(
+            "execution",
+            match &result {
+                Ok(_) => "succeeded",
+                Err(code) if code == DEADLINE_EXCEEDED || code == SESSION_CLOSED => "unknown",
+                Err(_) => "tool_error",
+            },
+        );
         // Execute tools retain known pre-launch errors and cached spawn failures.
         // A late deadline must not erase that outcome into an uncertain launch.
         if tool.descriptor().access == crate::dispatch::AccessClass::Execute {
@@ -159,6 +189,7 @@ impl SessionDispatcher {
             return Err(SESSION_CLOSED.to_owned());
         }
         if context.expired() {
+            trace.record("execution", "deadline_exceeded");
             return Err(DEADLINE_EXCEEDED.to_owned());
         }
         result
@@ -194,6 +225,7 @@ mod tests {
             method: method.into(),
             params,
             deadline_at: None,
+            diagnostic_nonce: None,
             permission,
         }
     }

@@ -110,8 +110,31 @@ pub struct RequestEnvelope {
     /// Absolute Gateway deadline; optional for older callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_nonce",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub diagnostic_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<Permission>,
+}
+
+fn read_nonce<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(input)?;
+    Ok(value
+        .as_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+        .map(str::to_owned))
+}
+
+pub fn hop_reference(nonce: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"reach-hop-v1/")
+        .chain_update(nonce)
+        .finalize();
+    format!("{digest:x}")[..32].to_owned()
 }
 
 pub fn parse_request_envelope(input: &str) -> Result<RequestEnvelope, ContractError> {
@@ -174,6 +197,12 @@ pub struct FsReadRequest {
     pub params: FsReadParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_nonce",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub diagnostic_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<Permission>,
 }
@@ -575,6 +604,32 @@ mod tests {
         "method": "fs.read",
         "params": { "workspace": "repo", "path": "README.md" }
     }"#;
+
+    #[test]
+    fn diagnostic_hint_is_optional() {
+        let mut fixture: Value =
+            serde_json::from_str(include_str!("../../../fixtures/rpc-diagnostic.json")).unwrap();
+        let text = fixture["request"].to_string();
+        let req = parse_request_envelope(&text).unwrap();
+        assert_eq!(
+            hop_reference(req.diagnostic_nonce.as_ref().unwrap()),
+            fixture["hopRef"]
+        );
+        assert_eq!(
+            req.diagnostic_nonce,
+            parse_fs_read_request(&text).unwrap().diagnostic_nonce
+        );
+        for bad in [
+            Value::Null,
+            Value::Bool(false),
+            Value::String("a".repeat(33)),
+        ] {
+            fixture["request"]["diagnosticNonce"] = bad;
+            let parsed = parse_request_envelope(&fixture["request"].to_string()).unwrap();
+            assert!(parsed.diagnostic_nonce.is_none());
+            assert_eq!(parsed.deadline_at, req.deadline_at);
+        }
+    }
 
     #[test]
     fn deadline_survives_typed_and_generic_requests() {

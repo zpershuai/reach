@@ -131,7 +131,7 @@ mkdir -p "$HOME/.local/share/reach/mcp/dist" "$HOME/.config/reach"
 chmod 700 "$HOME/.local/share/reach" "$HOME/.config/reach"
 install -m 644 packages/grok-bot-mcp-connector/package.json \
   "$HOME/.local/share/reach/mcp/package.json"
-for module in main config gateway server tools protocol invoker result version; do
+for module in main config gateway server tools protocol invoker rpc-diagnostics result version; do
   install -m 644 "packages/grok-bot-mcp-connector/dist/$module.js" \
     "$HOME/.local/share/reach/mcp/dist/$module.js"
 done
@@ -264,3 +264,11 @@ The default fixture first reads a control file. Its WebSocket relay delays or dr
 For attended acceptance on an authorized test setup, schedule ten non-overlapping one-minute slots with the designated approver. Wait through wanted, pending and connecting until ready within the slot. In each fresh session read a non-sensitive control file, request one synthetic use, have the approver verify identity and approve, check granted, invoke once, verify consumed success with no retention and close. Record elapsed times and count missed, blocked or incomplete slots separately in private storage. Require ten complete passes. Automated approvals do not count toward this check.
 
 When the isolated store is available, the approver may explicitly save for one hour or approve one use of a matching saved credential. Each use still requires a new request and approval. Saving happens before login. Failed storage prevents login. To revoke saved records follow [local removal](../reference/protocol.md#private-retention-on-linux). Cancelling a request alone leaves saved records intact.
+
+### Credential observations
+
+A successful status call reports what is known. Only a consumed receipt with outcome `success` confirms successful use. For `unknown` inspect `result._meta["reach/diagnostic"]` and check the original authorization on the same owned session. If no authorization ID arrived, use the diagnostic reference for operator review. Never resubmit a decision or invocation on timeout.
+
+### Recovering from an RPC failure
+
+Read `code`, `stage`, `execution`, `nextAction` and `diagnosticId` in `result._meta["reach/diagnostic"]` or JSON-RPC `error.data`. A write with `DEADLINE_EXCEEDED / reply / unknown / reread` may have committed. Read it again and check the revision. After an uncertain launch check process status by the original launchId on the owned session. Retry only after confirmed absence with identical parameters and the same launchId. If close times out, check session state. Local disconnection does not prove remote cleanup. Never replay a partially completed batch. Give the reference to an authorized operator when the original session is unavailable.

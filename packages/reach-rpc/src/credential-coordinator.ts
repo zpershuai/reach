@@ -1,5 +1,6 @@
 import { createHash, randomBytes, type KeyObject } from "node:crypto";
 import { z } from "zod";
+import { Attempt, currentAttempt, newRef, type Execution } from "./mcp/rpc-diagnostics.js";
 import { VaultAudit } from "./console-api/vault-audit.js";
 import type { Assignment, CredentialPolicy } from "./console-api/credential-policy.js";
 import type { CallerContext, GatewayEvents } from "./console-api/events.js";
@@ -35,6 +36,7 @@ export interface CredentialAccess {
 }
 type Phase = "preparing" | "requested" | "depositing" | "denied" | "invoking" | "cancelling" | Receipt["state"];
 interface Entry {
+  operationRef: string;
   assignment: Assignment;
   route: CredentialRoute;
   scope: Scope;
@@ -54,6 +56,32 @@ const unavailable = () => ({ error: "CREDENTIAL_UNAVAILABLE" });
 const missing = () => ({ error: "CREDENTIAL_NOT_FOUND" });
 const terminal = new Set<Phase>(["consumed", "denied", "expired", "cancelled"]);
 const useScope = (e: Entry) => e.scope.useUntil || e.scope.expiresAt;
+
+function observedExecution(action: Action, result: PublicResult, attempt: Attempt): Execution {
+  if (result.error) {
+    if (attempt.privateReason === "VAULT_NOT_SENT") return "not_sent";
+    return attempt.attempted ? "unknown" : "rejected";
+  }
+  switch (result.state) {
+    case "consumed":
+      if (result.outcome === "success") return "succeeded";
+      return result.outcome === "failure" ? "failed" : "unknown";
+    case "cancelled":
+      return action === "cancel" ? "succeeded" : "rejected";
+    case "expired":
+    case "denied":
+      return "rejected";
+    case "requested":
+    case "depositing":
+    case "granted":
+    case "invoking":
+    case "claimed":
+    case "cancelling":
+      return "pending";
+    default:
+      return "unknown";
+  }
+}
 
 export class CredentialCoordinator {
   private entries = new Map<string, Entry>();
@@ -126,11 +154,33 @@ export class CredentialCoordinator {
     const scope = e.scope.mode === "pending" ? { ...e.scope, challenge: "" } : e.scope;
     if (method !== "credential.revoke" && !this.current(e)) throw new CredentialFailure("VAULT_AUTHORITY_LOST");
     const command = credentialCommand(method).parse(signCommand(this.key, method, scope, payload));
-    const result = await e.route.forward(method, command, deadline);
+    const parent = currentAttempt();
+    // Cleanup must still run even when the caller cannot receive a reply.
+    if (method !== "credential.revoke" && (parent?.expired ||
+        (parent?.deadlineAt !== undefined && this.now() >= parent.deadlineAt))) {
+      throw new CredentialFailure("VAULT_NOT_SENT");
+    }
+    const hop = new Attempt(parent?.sink, parent?.id);
+    hop.operationRef = e.operationRef;
+    hop.step = method.split(".")[1] as Attempt["step"];
     try {
-      return credentialResult(method, e.scope.authorizationId, result);
-    } catch {
-      throw new CredentialFailure("VAULT_INVALID_RECEIPT");
+      if (method !== "credential.revoke" && parent?.deadlineAt !== undefined) {
+        deadline = Math.min(deadline ?? Infinity, parent.deadlineAt);
+      }
+      const result = await hop.run(() => e.route.forward(method, command, deadline));
+      let receipt;
+      try { receipt = credentialResult(method, e.scope.authorizationId, result); }
+      catch { throw new CredentialFailure("VAULT_INVALID_RECEIPT"); }
+      hop.log("credential");
+      return receipt;
+    } catch (cause) {
+      hop.log("credential", cause instanceof CredentialFailure ? cause.code : "VAULT_UNCONFIRMED");
+      throw cause;
+    } finally {
+      if (parent && parent.operationRef === e.operationRef) {
+        parent.hopRef = hop.hopRef;
+        parent.attempted ||= hop.attempted;
+      }
     }
   }
   private pending(locator: string, actor: number) {
@@ -139,7 +189,7 @@ export class CredentialCoordinator {
       (e) => e.locator === locator && e.scope.approverId === actor && e.phase === "requested",
     );
   }
-  review(input: unknown, actor: number) {
+  review(input: unknown, actor: number, audit?: VaultAudit) {
     const { locator, mode } = z
       .object({ locator: token, mode: z.enum(["once", "save", "reuse"]).default("once") })
       .strict()
@@ -154,6 +204,7 @@ export class CredentialCoordinator {
     };
     const revision = random();
     e.review = { revision, scope };
+    if (audit) audit.attempt.operationRef = e.operationRef;
     return {
       revision,
       scope,
@@ -187,7 +238,10 @@ export class CredentialCoordinator {
       (scope.mode === "reuse" ? decision.payload !== undefined : !decision.payload)
     )
       return;
-    if (audit) audit.engineId = scope.engineId;
+    if (audit) {
+      audit.engineId = scope.engineId;
+      audit.attempt.operationRef = e.operationRef;
+    }
     e.review = undefined;
     if (decision.action === "deny") {
       e.phase = "denied";
@@ -281,6 +335,7 @@ export class CredentialCoordinator {
       retainUntil: 0,
     };
     const e: Entry = {
+      operationRef: newRef(),
       assignment,
       route,
       scope,
@@ -291,6 +346,8 @@ export class CredentialCoordinator {
       removedAt: expiresAt + 300000,
     };
     this.entries.set(scope.authorizationId, e);
+    const attempt = currentAttempt();
+    if (attempt) attempt.operationRef = e.operationRef;
     try {
       const probe = await this.send(e, "credential.prepare");
       if (!("epoch" in probe) || this.now() >= expiresAt) throw new Error();
@@ -308,13 +365,17 @@ export class CredentialCoordinator {
       e.scope = { ...scope, challenge: prep.challenge };
       e.phase = "requested";
       return { ...this.view(e), approvalUrl: this.origin + "/console/#vault/" + e.locator };
-    } catch {
+    } catch (cause) {
+      if (attempt) attempt.privateReason = cause instanceof CredentialFailure ? cause.code : "VAULT_UNCONFIRMED";
       this.entries.delete(scope.authorizationId);
       this.revoke(e);
       return unavailable();
     }
   }
   async call(route: CredentialRoute, action: Action, input: unknown): Promise<PublicResult> {
+    const attempt = currentAttempt();
+    if (!attempt) return new Attempt(this.events?.logger).run(() => this.call(route, action, input));
+    attempt.method = "credential." + action;
     const start = this.now();
     const fields = {
       requestId: random(),
@@ -326,12 +387,18 @@ export class CredentialCoordinator {
     this.events?.emit("rpc.started", fields);
     const result: PublicResult = await this.execute(route, action, input).catch(unavailable);
     const denied = "error" in result && result.error === "PERMISSION_DENIED";
-    const failed = "error" in result || result.state === "unknown" || result.outcome === "failure";
+    const reason = attempt.privateReason;
+    const error = typeof result.error === "string" ? result.error : undefined;
+    const execution = observedExecution(action, result, attempt);
+    attempt.credentialExecution = execution;
+    const code = error ?? (execution === "unknown" ? "OPERATION_UNKNOWN" : execution === "failed" ? "OPERATION_FAILED" : undefined);
+    attempt.observation = denied ? "denied" : reason || error ? "error" : "ok";
+    if (code) attempt.record(code, denied ? "policy" : "credential", execution);
+    attempt.log("terminal", reason ?? code);
     this.events?.emit(denied ? "rpc.denied" : "rpc.finished", {
-      ...fields,
-      stage: denied ? "policy" : "route",
-      code: typeof result.error === "string" ? result.error : undefined,
-      outcome: denied ? "denied" : failed ? "error" : "ok",
+      ...fields, ...attempt.fields(),
+      stage: denied ? "policy" : "route", code: reason ?? code,
+      outcome: denied ? "denied" : code ? "error" : "ok",
       latencyMs: Math.max(0, this.now() - start),
     });
     return result;
@@ -351,6 +418,8 @@ export class CredentialCoordinator {
       !route.current()
     )
       return missing();
+    const attempt = currentAttempt();
+    if (attempt) attempt.operationRef = e.operationRef;
     if (action === "invoke") {
       if (e.phase !== "granted" || !("handle" in parsed.data) || parsed.data.handle !== e.handle)
         return { error: "PERMISSION_DENIED" };
@@ -378,7 +447,8 @@ export class CredentialCoordinator {
         e.phase = r.state === "granted" ? "invoking" : r.state;
         if (r.state === "consumed") e.receipt = r;
       }
-    } catch {
+    } catch (cause) {
+      if (attempt) attempt.privateReason = cause instanceof CredentialFailure ? cause.code : "VAULT_UNCONFIRMED";
       if (e.phase === before) e.phase = "unknown";
     }
     return this.view(e);

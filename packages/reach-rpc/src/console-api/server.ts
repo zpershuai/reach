@@ -23,7 +23,9 @@ const name = z.string().trim().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/);
 const override = z.object({ kind: z.enum(deviceKinds), model: z.string().max(64).regex(/^[^\x00-\x1f\x7f]*$/) }).strict();
 const enginePatch = z.object({ displayName: name.optional(), deviceOverride: override.nullable().optional() }).strict();
 const settingsPatch = z.object({ retentionDays: z.number().int().min(1).max(365).optional(), theme: z.enum(["light", "dark", "system"]).optional(), heartbeatDisplay: z.boolean().optional() }).strict();
+const activityRef = z.string().regex(/^[a-f0-9]{32}$/).optional();
 const activityQuery = z.object({
+  reference: activityRef, diagnosticId: activityRef, parentId: activityRef, operationRef: activityRef,
   from: z.coerce.number().int().optional(), to: z.coerce.number().int().optional(), engineId: z.string().optional(), clientLabel: z.string().optional(),
   methodClass: z.enum(["read", "write", "exec", "control", "skill"]).optional(), outcome: z.enum(["ok", "error", "denied", "not_ok"]).optional(),
   cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(200).optional(),
@@ -158,7 +160,7 @@ export class ConsoleServer {
       const method = request.method;
       if (this.vault && attempt) {
         const body = await readBody();
-        const result = path === "vault/lookup" ? this.vault.review(body, actor.id) : await this.vault.decide(body, actor.id, attempt);
+        const result = path === "vault/lookup" ? this.vault.review(body, actor.id, attempt) : await this.vault.decide(body, actor.id, attempt);
         if (!result) {
           attempt.record("rejected", "VAULT_REVIEW_UNAVAILABLE");
           sendJson(response, 404, { code: "CREDENTIAL_NOT_FOUND" });

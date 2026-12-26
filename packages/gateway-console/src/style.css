@@ -506,3 +506,11 @@ pre.command { margin: 0; padding: 12px; border-radius: 8px; background: var(--su
 .vault-approval input { display: block; width: 100%; margin-block: .6rem 1rem; }
 .vault-approval .btn { margin-right: .75rem; }
 .vault-approval > a { display: block; margin-top: 1.5rem; }
+
+.reference-filter { display: flex; gap: 8px; padding: 14px 16px 0; }
+.reference-filter input { width: min(38ch, 100%); min-width: 0; }
+.rpc-evidence { font-size: 12px; margin-top: 4px; }
+.rpc-evidence summary { cursor: pointer; color: var(--muted); }
+.rpc-evidence dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; white-space: normal; min-width: 260px; }
+.rpc-evidence dt { color: var(--muted); }
+.rpc-evidence dd { margin: 0; overflow-wrap: anywhere; }

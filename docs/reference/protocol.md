@@ -190,6 +190,28 @@ One Gateway can manage multiple registered Engines, each with its own credential
 Remote MCP clients connect to the same Gateway's HTTPS `/mcp` using an explicitly scoped delegated/OAuth credential, or a trusted global Owner token. The endpoint exposes static underscore filesystem and process tools, discovers registered Engines and returns promptly while idle devices connect. HTTP MCP sessions have identity-bound ownership, bounded requests, and DELETE/idle cleanup. Desktop stdio clients remain supported. See [MCP installation](../deploy/mcp.md) and the [Grok Bot plugin](../../grok-bot-plugin/README.md).
 
 
+## Diagnosing one failed operation
+
+Both MCP transports return a five-field diagnostic in tool result metadata. JSON-RPC errors use the same object in `error.data`. A valid status receipt stays in the original content even when it reports failure or uncertainty. An example of `result._meta["reach/diagnostic"]` for a write is
+
+```json
+{"diagnosticId":"0123456789abcdef0123456789abcdef","code":"DEADLINE_EXCEEDED","stage":"reply","execution":"unknown","nextAction":"reread"}
+```
+
+| Observation | Execution | Next step |
+| --- | --- | --- |
+| Expired before dispatch | not_sent | Check budget and session |
+| Validation, grant or duplicate refusal | rejected | Correct the request. A duplicate cannot resolve its predecessor |
+| Active work | pending | Observe the same operation |
+| Confirmed result | succeeded or failed | Use the operation result |
+| Missing valid reply after handoff, including an ambiguous Engine deadline | unknown | Check state before further action |
+
+Start with the reference in the error or `X-Reach-Diagnostic-Id`. Controller failure headers include `X-Reach-Diagnostic-Code`, `X-Reach-Diagnostic-Stage` and `X-Reach-Diagnostic-Execution`. Find the matching Gateway dispatch line, then search the Engine logs for its hopRef. For example the synthetic nonce in `fixtures/rpc-diagnostic.json` yields `ebbf52fef2c0d3a152e684f1a6790fa0`. If stdio loses the HTTP response, follow the local reference on stderr to clientRef, then find the same clientRef in Gateway ingress logs. This unverified hint cannot authorize a request.
+
+Each outgoing Gateway envelope can include a fresh 32-character lowercase hex `diagnosticNonce`. The hopRef is the first 32 lowercase hex digits of SHA-256 over ASCII `reach-hop-v1/` followed by the nonce text. The stdio header `X-Reach-Client-Nonce` uses the same construction with `reach-client-v1/` for clientRef. Keep raw hints, wire IDs and payloads out of service logs. Neither hint affects request identity, signatures or permissions. Ignore malformed hints and omit the envelope hint if needed to fit the existing limit. Older peers can omit all metadata. A missing trace cannot establish non-execution.
+
+For a loopback rehearsal, build the debug Engine with `cargo build --locked --bin engine` and the Gateway with `npm run build --prefix packages/reach-rpc`. Run `node packages/reach-rpc/test-rpc-diagnostics.mjs` to compare pre-send expiry, Engine expiry and a dropped write reply on HTTP and stdio. Pass the path to a previously built checkout as the sole argument to also check mixed versions. The fixture uses temporary workspaces and synthetic content.
+
 ## RPC deadlines and retry behavior
 
 The Gateway stamps each forwarded request with optional RFC3339 `deadlineAt`, bounded by its RPC timeout and any earlier caller deadline. That deadline includes Gateway processing and Engine queue time. The Engine converts the remaining budget to a monotonic deadline and caps it by Runtime and Tool policy; validation never restarts the budget. An expired queued write does not execute. A shorter caller or Tool deadline returns `DEADLINE_EXCEEDED` without discarding unrelated queued work; the Gateway forwarding timeout and Engine hard execution bound still close unresponsive sessions. Pending RPCs and running Tools count as activity, even if an idle timeout is shorter than the execution bound.

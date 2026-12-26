@@ -102,7 +102,7 @@ def install_engine(repo, home, source, config, devices=None, *, runner=subproces
                 stage(config_dir / 'mcp-devices.json', source=devices)
                 package = repo / 'packages/grok-bot-mcp-connector'
                 stage(engine_dir / 'mcp/package.json', source=package / 'package.json', mode=0o644)
-                for name in ['main.js', 'config.js', 'gateway.js', 'server.js', 'tools.js', 'protocol.js', 'invoker.js', 'result.js', 'version.js', 'version.json']:
+                for name in ['main.js', 'config.js', 'gateway.js', 'server.js', 'tools.js', 'protocol.js', 'invoker.js', 'rpc-diagnostics.js', 'result.js', 'version.js', 'version.json']:
                     stage(engine_dir / 'mcp/dist' / name, source=package / 'dist' / name, mode=0o644)
                 mcp_version = json.loads((package / 'dist/version.json').read_text())['version']
             if devices or (engine_dir / 'mcp/dist/main.js').exists() and (config_dir / 'mcp-devices.json').exists():

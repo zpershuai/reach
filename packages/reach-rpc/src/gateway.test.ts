@@ -695,7 +695,10 @@ test("job completion closes the session and restores the idle heartbeat", async 
     assert.equal((await complete.json() as { type: string }).type, "response");
     await Promise.all([once(socket, "close"), sessionClosed]);
 
-    assert.deepEqual(events, [
+    const trace = events.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+    const dispatch = trace.find(row => row.event === "dispatch");
+    assert.ok(trace.some(row => row.event === "terminal" && row.diagnosticId === dispatch.diagnosticId && row.execution === "succeeded" && !row.code));
+    assert.deepEqual(events.filter(line => !line.startsWith("{")), [
       "Reach session connected",
       "Reach session ready",
       "Reach session job done",

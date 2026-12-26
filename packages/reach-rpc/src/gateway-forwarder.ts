@@ -1,3 +1,4 @@
+import { Attempt, currentAttempt, engineErrorExecution, newRef, reference, RpcFailure } from "./mcp/rpc-diagnostics.js";
 import { CredentialFailure } from "./credential-contract.js";
 import { WebSocket } from "ws";
 import { processSchemas } from "./process-contract.js";
@@ -12,6 +13,7 @@ import { auditInvocation } from "./console-api/audit.js";
 export interface PendingRpc {
   resolve: (payload: Record<string, unknown>, bytes?: number) => void;
   reject: (error: Error) => void;
+  socket: WebSocket;
   timer: ReturnType<typeof setTimeout>;
   credential: boolean;
 }
@@ -65,34 +67,58 @@ export class SessionRpcForwarder {
     for (const [requestId, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       this.noteTimedOutRequest(requestId);
-      pending.reject(pending.credential ? new CredentialFailure("VAULT_TRANSPORT_LOST") : new Error(reason));
+      pending.reject(pending.credential ? new CredentialFailure("VAULT_TRANSPORT_LOST") : new RpcFailure("TRANSPORT_LOST","reply","unknown",reason));
       this.pendingRpcs.delete(requestId);
     }
   };
 
-  public forwardToEngine = (envelope: Record<string, unknown>, closeOnTimeout: boolean, onResponseBytes?: (bytes: number) => void): Promise<Record<string, unknown>> => {
+  public forwardToEngine = (envelope: Record<string, unknown>, closeOnTimeout: boolean, onResponseBytes?: (bytes: number) => void, attempt = currentAttempt() ?? new Attempt(), onStart?: () => void): Promise<Record<string, unknown>> => {
     const session = this.state.liveSession;
     if (!session || session.socket.readyState !== WebSocket.OPEN || session.closed) {
-      return Promise.reject(new Error("no ready session"));
+      return Promise.reject(new RpcFailure("SESSION_NOT_READY", "session", "not_sent", "no ready session"));
     }
     const requestId = envelope.requestId;
     if (typeof requestId !== "string" || !requestId) {
-      return Promise.reject(new Error("missing requestId"));
+      return Promise.reject(new RpcFailure("INVALID_PARAMS", "validation", "rejected", "missing requestId"));
     }
     if (this.pendingRpcs.has(requestId) || this.seenRequestIds.has(requestId) || this.timedOutRequestIds.has(requestId)) {
-      return Promise.reject(new Error("duplicate requestId"));
+      return Promise.reject(new RpcFailure("DUPLICATE_REQUEST_ID", "dispatch", "rejected", "duplicate requestId"));
     }
     if (this.pendingRpcs.size >= MAX_PENDING_RPCS) {
-      return Promise.reject(new Error("too many pending rpcs"));
+      return Promise.reject(new RpcFailure("TOO_MANY_REQUESTS", "dispatch", "rejected", "too many pending rpcs"));
     }
 
     const credential = typeof envelope.method === "string" && envelope.method.startsWith("credential.");
     const deadline = typeof envelope.deadlineAt === "string" ? Date.parse(envelope.deadlineAt) : NaN;
     if (credential && !(deadline > this.now())) return Promise.reject(new CredentialFailure("VAULT_NOT_SENT"));
     const payload = { ...envelope, sessionId: session.sessionId, type: "request", protocol: "reach-rpc", version: "1.0" };
+    const diagnosticNonce = newRef();
+    let text: string;
+    try {
+      text = JSON.stringify({ ...payload, diagnosticNonce });
+      attempt.hopRef = reference(diagnosticNonce);
+      if (Buffer.byteLength(text) > MAX_WEBSOCKET_TEXT_BYTES) {
+        attempt.hopRef = undefined;
+        text = JSON.stringify(payload);
+        if (Buffer.byteLength(text) > MAX_WEBSOCKET_TEXT_BYTES)
+          return Promise.reject(new RpcFailure("REQUEST_TOO_LARGE","dispatch","rejected","message too large"));
+      }
+    } catch {
+      return Promise.reject(new RpcFailure("INVALID_PARAMS","validation","rejected","invalid rpc payload"));
+    }
+    if (attempt.expired || !(deadline > this.now())) {
+      if (credential) return Promise.reject(new CredentialFailure("VAULT_NOT_SENT"));
+      attempt.record("DEADLINE_EXCEEDED","dispatch","not_sent");
+      return Promise.resolve({ type:"error",requestId,error:{code:"DEADLINE_EXCEEDED"} });
+    }
     this.noteSeenRequest(requestId);
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.pendingRpcs.get(requestId)?.timer !== timer) return;
+        // Timers can fire just before the wall clock ticks. A spent shared
+        // HTTP budget must also stop subsequent calls in the same batch.
+        if (attempt.deadlineAt === deadline) attempt.expired = true;
+        attempt.record("DEADLINE_EXCEEDED","reply","unknown");
         this.pendingRpcs.delete(requestId);
         // Keep timed-out mutation IDs across teardown to prevent re-application.
         this.noteTimedOutRequest(requestId);
@@ -105,37 +131,26 @@ export class SessionRpcForwarder {
           resolve({ type: "error", requestId, error: { code: "DEADLINE_EXCEEDED" } });
           return;
         }
-        reject(new Error("session rpc timeout"));
+        reject(new RpcFailure("DEADLINE_EXCEEDED", "reply", "unknown", "session rpc timeout"));
         // Stop forwarding; a mutation already past its commit boundary may finish.
         this.state.closeLiveSession(1011, "session rpc timeout");
       }, Math.max(1, deadline - this.now()));
-      this.pendingRpcs.set(requestId, { credential, resolve: (reply, bytes = 0) => { onResponseBytes?.(bytes); resolve(reply); }, reject, timer });
+      this.pendingRpcs.set(requestId, { socket: session.socket, credential, resolve: (reply, bytes = 0) => { onResponseBytes?.(bytes); resolve(reply); }, reject, timer });
       this.state.resetIdleTimer?.();
-      try {
-        const text = JSON.stringify(payload);
-        if (Buffer.byteLength(text) > MAX_WEBSOCKET_TEXT_BYTES) {
-          clearTimeout(timer);
-          this.pendingRpcs.delete(requestId);
-          this.seenRequestIds.delete(requestId);
-          reject(new Error("message too large"));
-          return;
-        }
-        if (credential) {
-          session.socket.send(text, error => {
-            if (!error || this.pendingRpcs.get(requestId)?.timer !== timer) return;
-            clearTimeout(timer);
-            this.pendingRpcs.delete(requestId);
-            this.noteTimedOutRequest(requestId);
-            reject(new CredentialFailure("VAULT_TRANSPORT_LOST"));
-            session.monitor?.probe();
-          });
-        } else session.socket.send(text);
-      } catch (error) {
+      const lost = () => {
+        if (this.pendingRpcs.get(requestId)?.timer !== timer) return;
         clearTimeout(timer);
         this.pendingRpcs.delete(requestId);
-        this.seenRequestIds.delete(requestId);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
+        this.noteTimedOutRequest(requestId);
+        reject(credential ? new CredentialFailure("VAULT_TRANSPORT_LOST")
+          : new RpcFailure("TRANSPORT_LOST","reply","unknown","session closed"));
+        session.monitor?.probe();
+      };
+      attempt.attempted = true;
+      attempt.log("dispatch");
+      onStart?.();
+      try { session.socket.send(text, error => { if (error) lost(); }); }
+      catch { lost(); }
     });
   };
 
@@ -149,8 +164,24 @@ export class SessionRpcForwarder {
       requestId: typeof input.requestId === "string" ? input.requestId : undefined,
       method: typeof input.method === "string" ? input.method : undefined,
     };
+    const attempt = currentAttempt() ?? new Attempt();
+    const finish = (type: "rpc.denied" | "rpc.finished", details: GatewayEventFields) => {
+      const publish = () => {
+        attempt.observation = details.outcome;
+        attempt.log("terminal");
+        this.events?.emit(type, { ...fields, ...attempt.fields(), latencyMs: this.now() - receivedAt, ...details });
+      };
+      if (attempt.deferTerminal) attempt.publish = publish;
+      else publish();
+    };
     const denied = (stage: "route" | "policy", code: string): void => {
-      this.events?.emit("rpc.denied", { ...fields, stage, code, outcome: "denied" });
+      attempt.record(code, stage === "route" ? "session" : "policy", stage === "route" ? "not_sent" : "rejected");
+      finish("rpc.denied", { stage, code, outcome: "denied" });
+    };
+    const invalid = (statusCode: number, requestId?: string) => {
+      attempt.record("INVALID_PARAMS","validation","rejected");
+      finish("rpc.denied", { code: "INVALID_PARAMS", outcome: "denied" });
+      return { statusCode, payload: { type: "error", ...(requestId ? { requestId } : {}), error: { code: "INVALID_PARAMS" } } };
     };
     if (!session) {
       denied("route", "SESSION_CLOSED");
@@ -173,15 +204,16 @@ export class SessionRpcForwarder {
       envelope = parseRequestEnvelope(candidate);
       if (envelope.sessionId !== session.sessionId) throw new ContractError();
     } catch {
-      return { statusCode: 400, payload: { type: "error", error: { code: "INVALID_PARAMS" } } };
+      return invalid(400);
     }
 
     let invocation: ReturnType<typeof canonicalizeInvocation>;
     try {
       invocation = canonicalizeInvocation(envelope.method, envelope.params);
+      attempt.method = invocation.method;
       Object.assign(fields, auditInvocation(envelope.method, envelope.params));
     } catch {
-      return { statusCode: 200, payload: { type: "error", requestId: envelope.requestId, error: { code: "INVALID_PARAMS" } } };
+      return invalid(200, envelope.requestId);
     }
     if (invocation.method.startsWith("credential.")) {
       denied("policy", "PERMISSION_DENIED");
@@ -190,7 +222,7 @@ export class SessionRpcForwarder {
     let processKind: "execute" | "control" | undefined;
     if (invocation.method.startsWith("process.")) {
       const schema = processSchemas[invocation.method];
-      if (!schema?.safeParse(invocation.params).success) return { statusCode: 200, payload: { type: "error", requestId: envelope.requestId, error: { code: "INVALID_PARAMS" } } };
+      if (!schema?.safeParse(invocation.params).success) return invalid(200, envelope.requestId);
       if (invocation.method === "process.run" || invocation.method === "process.stop") {
         processKind = envelope.permission ? this.grants.matchesProcess(envelope.permission.grantId, session.sessionId, invocation.method, invocation.params, authority) : undefined;
         if (!processKind) {
@@ -216,15 +248,17 @@ export class SessionRpcForwarder {
         }
       }
     } catch {
-      return { statusCode: 400, payload: { type: "error", requestId: envelope.requestId, error: { code: "INVALID_PARAMS" } } };
+      return invalid(400, envelope.requestId);
     }
 
     const deadlineMs = Math.min(receivedAt + this.sessionRpcTimeoutMs, envelope.deadlineAt ? Date.parse(envelope.deadlineAt) : Infinity);
-    if (deadlineMs <= this.now()) {
+    if (deadlineMs <= this.now() || attempt.expired) {
+      attempt.record("DEADLINE_EXCEEDED","dispatch","not_sent");
+      finish("rpc.finished", { outcome: "error", code: "DEADLINE_EXCEEDED" });
       return { statusCode: 200, payload: { type: "error", requestId: envelope.requestId, error: { code: "DEADLINE_EXCEEDED" } } };
     }
     let responseBytes = 0;
-    this.events?.emit("rpc.started", fields);
+
     try {
       const reply = await this.forwardToEngine({
         deadlineAt: isoDate(deadlineMs),
@@ -236,18 +270,24 @@ export class SessionRpcForwarder {
         method: envelope.method,
         params: envelope.params,
         ...(envelope.permission ? { permission: processKind ? { grantId: envelope.permission.grantId, kind: processKind } : { grantId: envelope.permission.grantId } } : {}),
-      }, deadlineMs === receivedAt + this.sessionRpcTimeoutMs, bytes => { responseBytes = bytes; });
+      }, deadlineMs === receivedAt + this.sessionRpcTimeoutMs, bytes => { responseBytes = bytes; }, attempt,
+      () => this.events?.emit("rpc.started", { ...fields, ...attempt.fields() }));
       const error = reply.error as { code?: string } | undefined;
       if (invocation.method === "process.run" && reply.result && typeof reply.result === "object" && "processId" in reply.result && typeof reply.result.processId === "string") {
         fields.processId = reply.result.processId;
       }
-      this.events?.emit("rpc.finished", { ...fields, outcome: reply.type === "error" ? "error" : "ok", code: error?.code, latencyMs: this.now() - receivedAt, responseBytes });
+      if (!attempt.evidence) {
+        if (error) attempt.record(error.code, "engine", engineErrorExecution(invocation.method, error.code));
+        else attempt.record(undefined,"engine","succeeded");
+      }
+      finish("rpc.finished", { outcome: reply.type === "error" ? "error" : "ok", code: error?.code, responseBytes });
       return { statusCode: 200, payload: reply };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "session rpc failed";
-      const status = message === "no ready session" || message === "duplicate requestId" ? 409 : 503;
-      this.events?.emit("rpc.finished", { ...fields, outcome: "error", code: message === "session rpc timeout" ? "DEADLINE_EXCEEDED" : "SESSION_CLOSED", latencyMs: this.now() - receivedAt, responseBytes });
-      return { statusCode: status, payload: { error: message } };
+      const f = error instanceof RpcFailure ? error : new RpcFailure("INTERNAL_ERROR","dispatch",attempt.attempted ? "unknown":"not_sent","session rpc failed");
+      attempt.failure(f);
+      const status = ["SESSION_NOT_READY","DUPLICATE_REQUEST_ID"].includes(f.code) ? 409 : 503;
+      finish("rpc.finished", { outcome:"error", code:f.code, responseBytes });
+      return { statusCode: status, payload: { error: f.message } };
     }
   };
 

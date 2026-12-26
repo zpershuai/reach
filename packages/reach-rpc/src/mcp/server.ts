@@ -1,3 +1,4 @@
+import { currentAttempt } from "./rpc-diagnostics.js";
 import { createInterface } from "node:readline";
 import type { ConnectorConfig, DeviceConfig } from "./config.js";
 import { GatewayHttpError, HttpGatewayClient, SessionReplacedError, type GatewayClient, type ReadySession } from "./gateway.js";
@@ -235,6 +236,8 @@ export class McpServer {
     const device = this.config.devices.find((candidate) => candidate.id === deviceId);
     if (!device) return new Error(this.unknownDevice(deviceId));
     try {
+      const trace = currentAttempt();
+      if (trace) trace.localStage = "session";
       const previous = this.selected;
       if (previous?.device.id === device.id && !previous.uncertain) {
         const status = await previous.gateway.status();

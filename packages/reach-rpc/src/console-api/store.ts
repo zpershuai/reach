@@ -201,6 +201,17 @@ const migrations = [
     WHEN NEW.revoked_at IS NOT NULL BEGIN
       DELETE FROM credential_assignments WHERE principal_id=OLD.id;
     END;`,
+  `ALTER TABLE activity ADD COLUMN diagnostic_id TEXT;
+  ALTER TABLE activity ADD COLUMN parent_id TEXT;
+  ALTER TABLE activity ADD COLUMN operation_ref TEXT;
+  ALTER TABLE activity ADD COLUMN hop_ref TEXT;
+  ALTER TABLE activity ADD COLUMN diagnostic_stage TEXT;
+  ALTER TABLE activity ADD COLUMN observation TEXT;
+  ALTER TABLE activity ADD COLUMN execution TEXT;
+  ALTER TABLE activity ADD COLUMN next_action TEXT;
+  CREATE INDEX activity_diagnostic_id_ts ON activity(diagnostic_id, ts);
+  CREATE INDEX activity_parent_id_ts ON activity(parent_id, ts);
+  CREATE INDEX activity_operation_ref_ts ON activity(operation_ref, ts);`,
 ];
 
 /** Owns the database connection; callers close it after draining audit writes. */

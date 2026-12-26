@@ -133,7 +133,7 @@ mkdir -p "$HOME/.local/share/reach/mcp/dist" "$HOME/.config/reach"
 chmod 700 "$HOME/.local/share/reach" "$HOME/.config/reach"
 install -m 644 packages/grok-bot-mcp-connector/package.json \
   "$HOME/.local/share/reach/mcp/package.json"
-for module in main config gateway server tools protocol invoker result version; do
+for module in main config gateway server tools protocol invoker rpc-diagnostics result version; do
   install -m 644 "packages/grok-bot-mcp-connector/dist/$module.js" \
     "$HOME/.local/share/reach/mcp/dist/$module.js"
 done
@@ -267,3 +267,11 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 在获准的测试环境中与指定审批人安排十个互不重叠的一分钟时段。每轮新建会话，遇到 wanted、pending 或 connecting 时在时段内继续等待 ready。读取非敏感对照文件，申请单次合成凭据，由审批人复验并批准。确认 granted 后仅调用一次，核对 consumed、成功且无留存的回执并关闭会话。私下记录各阶段耗时，分别统计漏跑、受阻和未完成的时段。需十轮完整通过，自动审批演练不计入人工验收。
 
 隔离存储可用时，审批人可主动选择保存一小时，或批准使用一次已匹配的凭据。每次使用都需要重新申请并审批。先保存再登录，存储失败会阻止登录。要撤销已存凭据，请执行[本地移除步骤](../reference/protocol.md#private-retention-on-linux)。仅取消请求会保留已存凭据。
+
+### 凭据状态查询
+
+状态查询成功只说明取得了当前信息。只有 consumed 回执且 outcome 为 `success` 才能确认使用成功。结果为 `unknown` 时查看 `result._meta["reach/diagnostic"]`，在原会话查询原授权。未收到授权 ID 时，交由运维人员按诊断编号核查。超时后不要自动重提审批或调用。
+
+### RPC 失败后的处理
+
+从 `result._meta["reach/diagnostic"]` 或 JSON-RPC 的 `error.data` 读取 `code`、`stage`、`execution`、`nextAction` 和 `diagnosticId`。写入返回 `DEADLINE_EXCEEDED / reply / unknown / reread` 时可能已提交，先重读并核对修订号。进程启动结果未知时，在原会话按原 launchId 查询状态。只有确认不存在后才能用相同参数和原 launchId 重试。关闭超时应检查会话状态，本地断开不能证明远端清理完成。不要重放部分执行的批次。原会话不可用时请授权运维人员按诊断编号核查。

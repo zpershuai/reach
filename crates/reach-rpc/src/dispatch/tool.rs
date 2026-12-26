@@ -93,6 +93,7 @@ impl ToolError {
 /// Authorizer after verifying a write-class invocation's permission claim;
 /// Tools trust this context rather than the raw request payload.
 pub struct InvocationContext<'a> {
+    pub trace: Option<&'a crate::runtime::diagnostics::Trace>,
     #[cfg(target_os = "linux")]
     pub vault_socket: Option<&'a mut Option<std::os::unix::net::UnixStream>>,
     pub credential: Option<crate::credential::Command>,

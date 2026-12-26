@@ -53,6 +53,14 @@ export interface LiveEvent {
   type: EventType;
   engineId?: string;
   requestId?: string;
+  diagnosticId?: string;
+  parentId?: string;
+  operationRef?: string;
+  hopRef?: string;
+  diagnosticStage?: string;
+  observation?: string;
+  execution?: string;
+  nextAction?: string;
   method?: string;
   methodClass?: string;
   caller?: { type: string; label: string; verified: boolean };

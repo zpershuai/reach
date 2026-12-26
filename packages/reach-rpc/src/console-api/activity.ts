@@ -7,6 +7,10 @@ import type { GatewayEvents } from "./events.js";
 import type { ConsoleStore } from "./store.js";
 
 export interface ActivityFilters {
+  reference?: string;
+  diagnosticId?: string;
+  parentId?: string;
+  operationRef?: string;
   from?: number;
   to?: number;
   engineId?: string;
@@ -23,8 +27,9 @@ export interface ActivityRow extends AuditRecord { id: number }
 const selectColumns = `id, ts, event_type AS eventType, request_id AS requestId, engine_id AS engineId,
   client_label AS clientLabel, client_type AS clientType, principal_id AS principalId, method, method_class AS methodClass,
   workspace, path, script, process_id AS processId, launch_id AS launchId, outcome, code, stage,
-  latency_ms AS latencyMs, response_bytes AS responseBytes`;
-const exportColumns: Array<keyof ActivityRow> = ["id", "ts", "eventType", "requestId", "engineId", "clientLabel", "clientType", "principalId", "method", "methodClass", "workspace", "path", "script", "processId", "launchId", "outcome", "code", "stage", "latencyMs", "responseBytes"];
+  latency_ms AS latencyMs, response_bytes AS responseBytes,
+  diagnostic_id AS diagnosticId, parent_id AS parentId, operation_ref AS operationRef, hop_ref AS hopRef, diagnostic_stage AS diagnosticStage, observation AS observation, execution AS execution, next_action AS nextAction`;
+const exportColumns: Array<keyof ActivityRow> = ["id", "ts", "eventType", "requestId", "engineId", "clientLabel", "clientType", "principalId", "method", "methodClass", "workspace", "path", "script", "processId", "launchId", "outcome", "code", "stage", "latencyMs", "responseBytes", "diagnosticId", "parentId", "operationRef", "hopRef", "diagnosticStage", "observation", "execution", "nextAction"];
 
 export function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? "" : String(value);
@@ -58,6 +63,10 @@ export class ActivityLog {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error("Activity limit must be between 1 and 200");
     const clauses: string[] = [];
     const values: SQLInputValue[] = [];
+    if (filters.reference) {
+      clauses.push("(diagnostic_id = ? OR parent_id = ? OR operation_ref = ?)");
+      values.push(filters.reference, filters.reference, filters.reference);
+    }
     if (filters.excludeAuthFailed) clauses.push("event_type <> 'auth.failed'");
     for (const [key, column] of [["from", "ts >="], ["to", "ts <="]] as const) {
       const value = filters[key];
@@ -66,7 +75,7 @@ export class ActivityLog {
         clauses.push(`${column} ?`); values.push(value);
       }
     }
-    for (const [key, column] of [["engineId", "engine_id"], ["clientLabel", "client_label"], ["methodClass", "method_class"]] as const) {
+    for (const [key, column] of [["engineId", "engine_id"], ["clientLabel", "client_label"], ["methodClass", "method_class"], ["diagnosticId","diagnostic_id"], ["parentId","parent_id"], ["operationRef","operation_ref"]] as const) {
       if (filters[key] !== undefined) { clauses.push(`${column} = ?`); values.push(filters[key]!); }
     }
     if (filters.outcome === "not_ok") clauses.push("outcome IN ('error','denied')");

@@ -39,3 +39,13 @@ test("both MCP formatters reject malformed receipts and upstream error text", as
     assert.doesNotMatch(JSON.stringify(reply), /secret/);
   }
 });
+
+test("uncertain use metadata stays outside strict status content",async()=>{
+  const {credentialReply}=await import("../mcp/credential.js");
+  const authorizationId="ab".repeat(32);
+  const result={authorizationId,state:"consumed",outcome:"unknown",retention:"none",expiresAt:100};
+  const reply=credentialReply("status",{authorizationId},result);
+  assert.deepEqual(JSON.parse((reply.content as {text:string}[])[0].text),result);
+  assert.equal(reply.isError,undefined);
+  assert.match(JSON.stringify(reply._meta),/OPERATION_UNKNOWN/);
+});

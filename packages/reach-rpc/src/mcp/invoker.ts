@@ -1,3 +1,4 @@
+import { currentAttempt, engineErrorExecution } from "./rpc-diagnostics.js";
 import { type GatewayClient } from "./gateway.js";
 import { toolError, toolText } from "./result.js";
 /** Grant acquisition and one-shot RPC invocation, independent of device ownership. */
@@ -12,24 +13,30 @@ export class GrantAwareInvoker {
       const status = await gateway.status();
       if (!status.methods?.includes(method)) return toolError("PROCESS_UNSUPPORTED: Engine does not advertise this process method");
     }
+    const attempt = currentAttempt();
+    if (attempt) attempt.localStage = "policy";
     const permission = await this.mutationPermission(gateway, method, params);
     if (permission instanceof Error) return toolError(permission.message);
     let reply: Record<string, unknown>;
+    if (attempt) attempt.localStage = "dispatch";
     try { reply = await gateway.rpc(method, params, permission); }
     catch (cause) {
+      if (attempt && !attempt.evidence) attempt.record("TRANSPORT_LOST","reply","unknown");
       if (method === "process.run") {
         try {
           const status = await gateway.status();
           if (status.status !== "ready" && this.owns(gateway)) await this.release();
         } catch { if (this.owns(gateway)) await this.release(); }
-        return toolError(`${cause instanceof Error ? cause.message : "Launch outcome uncertain"}; launchId=${String(params.launchId)}. Query process.status with this launchId on the same session. If PROCESS_NOT_FOUND, retry only with the same launchId and identical parameters; never replay automatically.`);
+        return toolError("TRANSPORT_LOST");
       }
       throw cause;
     }
     if (reply.type === "error") {
       const code = typeof reply.error === "object" && reply.error !== null ? (reply.error as Record<string, unknown>).code : undefined;
+      if (attempt && !attempt.evidence) {
+        attempt.record(code, "reply", engineErrorExecution(method, code));
+      }
       if (code === "SESSION_CLOSED") await this.release();
-      if (method === "process.run" && code === "DEADLINE_EXCEEDED") return toolError(`DEADLINE_EXCEEDED; launchId=${String(params.launchId)}. Query process.status with this launchId on the same session. If PROCESS_NOT_FOUND, retry only with the same launchId and identical parameters; never replay automatically.`);
       return toolError(typeof code === "string" ? code : "Gateway RPC error");
     }
     return toolText(reply.result ?? reply);

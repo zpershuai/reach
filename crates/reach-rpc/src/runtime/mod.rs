@@ -6,6 +6,7 @@
 //! hidden loops.
 
 pub mod config;
+pub mod diagnostics;
 pub mod endpoint;
 pub mod hardware;
 pub mod runtime;

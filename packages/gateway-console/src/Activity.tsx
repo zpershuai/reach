@@ -83,6 +83,36 @@ export function collapseAuthFailures(rows: Activity[]): ActivityGroup[] {
   return groups;
 }
 
+const evidenceKeys = [
+  "diagnosticId", "parentId", "operationRef", "hopRef",
+  "diagnosticStage", "observation", "execution", "nextAction",
+] as const;
+
+function Evidence({ row }: { row: Activity }) {
+  const { t } = useT();
+  if (!row.diagnosticId) return null;
+  return (
+    <details className="rpc-evidence">
+      <summary>{t("activity.diagnostics")}</summary>
+      <dl>
+        {evidenceKeys.map(key => {
+          const value = row[key];
+          const translate = key === "observation" || key === "execution" || key === "nextAction";
+          if (!value && (key === "operationRef" || key === "hopRef" || key === "parentId")) return null;
+          return (
+            <Fragment key={key}>
+              <dt>{t(`activity.${key}`)}</dt>
+              <dd>{!value ? t("activity.noEvidence") : translate
+                ? t(`activity.evidence.${value}` as "activity.evidence.unknown", { defaultValue: value })
+                : <code>{value}</code>}</dd>
+            </Fragment>
+          );
+        })}
+      </dl>
+    </details>
+  );
+}
+
 export const ActivityTable = memo(function ActivityTable({
   rows,
   tall = false,
@@ -131,6 +161,7 @@ export const ActivityTable = memo(function ActivityTable({
             {resultText(row)}
             {row.count !== undefined && ` ×${row.count}`}
           </span>
+          <Evidence row={row} />
         </td>
         <td>
           <span className="target" title={target}>
@@ -302,6 +333,16 @@ export function ActivityView({ snapshot }: { snapshot: Snapshot }) {
           </a>
         </div>
       </div>
+      <form className="reference-filter" onSubmit={event => {
+        event.preventDefault();
+        select("reference", String(new FormData(event.currentTarget).get("reference") ?? ""));
+      }}>
+        <input key={filters.reference ?? ""} name="reference" type="search"
+          onInput={event => { event.currentTarget.value = event.currentTarget.value.trim(); }}
+          aria-label={t("activity.findReference")} placeholder={t("activity.findReference")}
+          pattern="[0-9a-f]{32}" defaultValue={filters.reference ?? ""} />
+        <button className="btn small" type="submit">{t("activity.searchReference")}</button>
+      </form>
       <div className="filters">
         <label className="checkbox">
           <input
@@ -438,6 +479,10 @@ function matchesActivity(
     (row.type ?? row.eventType) === "auth.failed"
   )
     return false;
+  if (filters.reference && ![row.diagnosticId, row.parentId, row.operationRef].includes(filters.reference))
+    return false;
+  for (const key of ["diagnosticId","parentId","operationRef"] as const)
+    if (filters[key] && row[key] !== filters[key]) return false;
   if (filters.engineId && row.engineId !== filters.engineId) return false;
   if (
     filters.clientLabel &&

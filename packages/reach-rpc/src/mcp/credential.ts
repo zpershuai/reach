@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type Action, receipt, token } from "../credential-contract.js";
+import { Attempt, currentAttempt } from "./rpc-diagnostics.js";
 import { toolError, toolText } from "./result.js";
 
 // Recheck the Gateway boundary before serializing any external reply.
@@ -56,7 +57,17 @@ export function credentialReply(action: Action, params: Record<string, unknown>,
     (action !== "status" && "handle" in parsed.data)
   )
     return toolError("CREDENTIAL_UNAVAILABLE");
-  return toolText(parsed.data);
+  const result = toolText(parsed.data);
+  const receipt = parsed.data;
+  const uncertain = receipt.state === "unknown" || ("outcome" in receipt && receipt.outcome === "unknown");
+  const failedUse = "outcome" in receipt && receipt.outcome === "failure";
+  if (uncertain || failedUse) {
+    const a = currentAttempt() ?? new Attempt();
+    a.method = "credential." + action;
+    const d = a.record(uncertain ? "OPERATION_UNKNOWN":"OPERATION_FAILED","credential",uncertain?"unknown":"failed");
+    result._meta = { "reach/diagnostic": d };
+  }
+  return result;
 }
 
 export { actions, actionSchemas } from "../credential-contract.js";

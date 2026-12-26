@@ -1,3 +1,4 @@
+import { Attempt, currentAttempt, httpFailure } from "./rpc-diagnostics.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { EngineApi } from "./in-process.js";
@@ -57,6 +58,13 @@ class HttpError extends Error {
 
 function json(response: ServerResponse, status: number, body?: unknown): void {
   if (response.destroyed || response.writableEnded) return;
+  const a = currentAttempt();
+  if (a && status >= 400) {
+    const data = httpFailure(a,status);
+    if (body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object")
+      Object.assign(body.error,{data});
+    a.log("response");
+  }
   if (body === undefined) { response.writeHead(status); response.end(); return; }
   const text = JSON.stringify(body);
   response.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
@@ -231,6 +239,11 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   sweep.unref();
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const parent = currentAttempt();
+    if (!parent) return new Attempt().run(()=>handle(request,response));
+    response.setHeader("X-Reach-Diagnostic-Id",parent.id);
+    const children: Attempt[] = [];
+    let completed = 0;
     const deadline = Date.now() + budgetMs;
     let readingSession: HttpSession | undefined;
 
@@ -335,20 +348,37 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
       }
       if (session.reading + session.queued >= maxQueue) throw new HttpError(429, "MCP session queue is full");
       const current = session;
+      for (const _ of requests) children.push(batch ? new Attempt(parent.sink,parent.id) : parent);
       const dispatch = async (): Promise<Record<string, unknown>[]> => {
         requireActive(current);
         current.messages.length = 0;
-        current.server.deadlineAt = deadline - Math.min(100, budgetMs / 10);
-        for (const message of requests) {
+        current.server.deadlineAt = Math.floor(deadline - Math.min(100, budgetMs / 10));
+        for (const [index,message] of requests.entries()) {
+          const child = children[index];
           requireActive(current);
-          if (Date.now() >= current.server.deadlineAt) throw new HttpError(408, "MCP response budget exceeded before dispatch");
+          if (parent.expired || children[index - 1]?.expired || Date.now() >= current.server.deadlineAt) throw new HttpError(408, "MCP response budget exceeded before dispatch");
           if (!current.server.initialized && message.method !== "notifications/initialized" && message.method !== "initialize" && message.method !== "ping") throw new HttpError(400, "Send notifications/initialized before using tools");
           if (verified && verified.kind !== "owner" && message.method === "tools/call") {
             const parameters = message.params as { arguments?: { deviceId?: unknown } } | undefined;
             const deviceId = parameters?.arguments?.deviceId;
             if (typeof deviceId === "string" && !authorizedEngines.has(deviceId)) throw new HttpError(404, "unknown or unauthorized engine");
           }
-          await current.server.receive(message);
+          await child.run(async () => {
+            await current.server.receive(message);
+            // Validation and grant failures can finish before the forwarder.
+            if (message.method === "tools/call" && !child.terminal && child.evidence) {
+              const denied = ["rejected", "not_sent"].includes(child.evidence.execution);
+              child.observation = denied ? "denied" : "error";
+              child.log("terminal");
+              options.events?.emit(denied ? "rpc.denied" : "rpc.finished", {
+                caller: current.server.caller, method: child.auditMethod, engineId: child.engineId,
+                code: child.evidence.code, outcome: child.observation,
+                latencyMs: Math.round(performance.now() - child.started),
+              });
+            }
+          });
+          completed++;
+          if (batch && !child.terminal) child.log("terminal");
           if (current.server.initialized) current.notifications.ready();
         }
         return current.messages.filter((message) => "id" in message).slice();
@@ -359,7 +389,26 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
     } catch (cause) {
       const status = cause instanceof HttpError || cause instanceof GatewayHttpError ? cause.status : 503;
       if (status === 408 || status === 413) response.setHeader("connection", "close");
-      json(response, status, rpcError(cause instanceof HttpError ? cause.code : -32603, cause instanceof Error ? cause.message : "MCP request failed"));
+      let message = cause instanceof HttpError ? cause.message : "MCP request failed";
+      if (status === 408) {
+        parent.expired = true;
+        const partial = completed > 0 || children.some(child => child.attempted);
+        for (const child of children.slice(completed)) {
+          child.expired = true;
+          if (child === parent) continue;
+          const snapshot = child.snapshot();
+          if (!snapshot.evidence) httpFailure(snapshot, 408);
+          snapshot.log("response");
+        }
+        const timeout = parent.snapshot();
+        if (partial) {
+          timeout.record("DEADLINE_EXCEEDED", "response", "unknown");
+          message = "MCP response budget exceeded. Work may have completed. Inspect the reference before continuing. Do not replay.";
+        }
+        timeout.run(() => json(response, status, rpcError(cause instanceof HttpError ? cause.code : -32603, message)));
+        return;
+      }
+      json(response, status, rpcError(cause instanceof HttpError ? cause.code : -32603, message));
     } finally {
       releaseReadPin();
     }

@@ -5,6 +5,7 @@ import { CredentialCoordinator, type CredentialRoute } from "../credential-coord
 import { binding } from "../credential-signing.js";
 import { CredentialFailure, credentialCommand, type Scope } from "../credential-contract.js";
 import type { CredentialPolicy } from "./credential-policy.js";
+import { currentAttempt } from "../mcp/rpc-diagnostics.js";
 import { VaultAudit } from "./vault-audit.js";
 import { GatewayEvents } from "./events.js";
 import { ActivityLog } from "./activity.js";
@@ -455,6 +456,7 @@ test("approval stages correlate without exposing authority or depending on audit
     assert.ok(handle);
     audit.flush();
     const rows=store.db.prepare("SELECT * FROM activity ORDER BY id").all();
+    assert.ok(rows.every(r=>r.operation_ref && r.operation_ref === rows[0].operation_ref));
     assert.deepEqual(rows.map(r=>r.method),["vault.deposit","vault.confirm","vault.granted"]);
     assert.deepEqual(rows.map(r=>r.code),["VAULT_ACK_TIMEOUT","VAULT_CONFIRMED",null]);
     assert.ok(rows.every(r=>r.request_id && r.request_id===rows[0].request_id && r.event_type==="admin.action" &&
@@ -478,4 +480,71 @@ test("approval stages correlate without exposing authority or depending on audit
     f.vault.close(); broken.close(); audit.close(); activity.close(); store.close();
     rmSync(dir,{recursive:true,force:true});
   }
+});
+
+test("credential observations retain operation outcome and private correlation",async()=>{
+  for(const outcome of ["unknown","success","failure","lost","invalid"]){
+    const events=new GatewayEvents();
+    const {route,vault}=scenario(events);
+    try {
+      const {approvalUrl,authorizationId}=await vault.call(route,"request",request);
+      const locator=String(approvalUrl).split("/").pop();
+      const review=new VaultAudit(events);
+      const {revision}=vault.review({locator},1,review)!;
+      review.record("review");
+      await vault.decide({action:"approve",locator,revision,payload:"11".repeat(49)},1,new VaultAudit(events));
+      const {handle}=await vault.call(route,"status",{authorizationId});
+      assert.equal(events.replay(0).at(-1)?.execution, "pending");
+      route.forward=async method=>{
+        if(method==="credential.invoke")return {authorizationId,state:"claimed",outcome:"none",retention:"none"};
+        if(outcome==="lost") throw new CredentialFailure("VAULT_TRANSPORT_LOST");
+        return {authorizationId,state:"consumed",outcome,retention:"none"};
+      };
+      await vault.call(route,"invoke",{authorizationId,handle});
+      assert.equal(events.replay(0).at(-1)?.execution,"pending");
+      await vault.call(route,"status",{authorizationId});
+      const rows=events.replay(0).filter(e=>e.type!=="rpc.started");
+      const last=rows.at(-1)!;
+      assert.ok(last.operationRef && rows.every(r=>r.operationRef===last.operationRef));
+      assert.equal(last.observation,["lost","invalid"].includes(outcome)?"error":"ok");
+      assert.equal(last.execution,outcome==="success"?"succeeded":outcome==="failure"?"failed":"unknown");
+      assert.equal(last.outcome,outcome==="success"?"ok":"error");
+      await vault.call({...route,principalId:"other"},"status",{authorizationId});
+      assert.equal(events.replay(0).at(-1)?.operationRef,undefined);
+    } finally { vault.close(); }
+  }
+});
+
+test("expired and cancelled credentials do not report successful use", async () => {
+  for (const cancel of [true, false]) {
+    const events = new GatewayEvents();
+    const { route, vault, expire } = scenario(events);
+    try {
+      const { authorizationId } = await vault.call(route, "request", request);
+      if (cancel) {
+        await vault.call(route, "cancel", { authorizationId });
+        assert.equal(events.replay(0).at(-1)?.execution, "succeeded");
+      } else expire();
+      const result = await vault.call(route, "status", { authorizationId });
+      assert.equal(result.state, cancel ? "cancelled" : "expired");
+      const observation = events.replay(0).at(-1)!;
+      assert.equal(observation.observation, "ok");
+      assert.equal(observation.execution, "rejected");
+    } finally { vault.close(); }
+  }
+});
+
+test("Vault sends use the Gateway logger and unsent steps cannot inherit a deposit hop", async () => {
+  const logs: string[] = [];
+  const events = new GatewayEvents(Date.now, line => logs.push(line));
+  const audit = new VaultAudit(events);
+  await audit.measure("deposit", async () => {
+    const step = currentAttempt()!;
+    step.hopRef = "b".repeat(32);
+    step.log("dispatch");
+  });
+  await assert.rejects(audit.measure("confirm", async () => { throw new CredentialFailure("VAULT_NOT_SENT"); }));
+  audit.record("revoke", "VAULT_NOT_SENT");
+  assert.equal(JSON.parse(logs[0]).diagnosticId, audit.attempt.id);
+  assert.deepEqual(events.replay(0).map(e => e.hopRef), ["b".repeat(32), undefined, undefined]);
 });

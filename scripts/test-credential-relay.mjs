@@ -3,16 +3,17 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import WebSocket, { WebSocketServer } from "ws";
 
-export async function startRelay(target, gatewayUrl) {
+
+export async function startRelay(target, gatewayUrl, ws) {
+  const {default: WebSocket, WebSocketServer} = ws ?? await import("ws");
   const server = createServer((incoming, response) => {
     assert.equal(incoming.url, "/heartbeat");
     // Preserve the Engine's half-closed HTTP request. Only relay upgraded traffic.
     target.emit("request", incoming, response);
   });
   const sockets = new WebSocketServer({ server, autoPong: false });
-  const control = { mode: "normal", deposits: 0, confirms: 0, invokes: 0, dropped: 0, disconnected: 0, probes: 0 };
+  const control = { mode: "normal", writes: 0, deposits: 0, confirms: 0, invokes: 0, dropped: 0, disconnected: 0, probes: 0 };
   sockets.on("connection", (device, req) => {
     device.pause();
     const gateway = new WebSocket(gatewayUrl.replace("http:", "ws:") + req.url, {autoPong:false});
@@ -30,6 +31,14 @@ export async function startRelay(target, gatewayUrl) {
         const text = data.toString();
         const frame = JSON.parse(text);
         if (from === gateway) {
+          if (frame.method === "fs.write") {
+            control.writes++;
+            if (control.mode === "engine-expiry") {
+              frame.deadlineAt = new Date(0).toISOString();
+              device.send(JSON.stringify(frame));
+              return;
+            }
+          }
           if (frame.method === "credential.deposit") {
             control.deposits++;
             deposit = frame.requestId;
@@ -48,6 +57,9 @@ export async function startRelay(target, gatewayUrl) {
             control.dropped++;
             return;
           }
+        } else if (control.mode === "lost-write" && frame.type === "response") {
+          control.dropped++;
+          return;
         } else if (deposit && frame.requestId === deposit && control.mode !== "normal") {
           assert.equal(frame.result?.state, "granted");
           control.dropped++;

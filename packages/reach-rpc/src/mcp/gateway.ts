@@ -1,3 +1,4 @@
+import { currentAttempt, diagnosticCode, executions, newRef, reference, stages, validRef } from "./rpc-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { validateGatewayUrl, type DeviceConfig } from "./config.js";
 
@@ -117,7 +118,15 @@ export class HttpGatewayClient implements GatewayClient {
       try {
         return this.parseStatus(await this.post("/session/status", undefined, Math.min(5000, this.remaining(deadline))));
       } catch (error) {
-        if (!isTransientTransportError(error) || Date.now() >= deadline) throw error;
+        if (!isTransientTransportError(error) || Date.now() >= deadline) {
+          const attempt = currentAttempt();
+          if (attempt && !attempt.clientFailure && !(error instanceof GatewayHttpError)) {
+            attempt.clientFailure = true;
+            attempt.record(Date.now() >= deadline || (error instanceof DOMException && error.name === "TimeoutError") ? "DEADLINE_EXCEEDED" : "TRANSPORT_LOST",
+              "session", attempt.attempted ? "unknown" : "not_sent");
+          }
+          throw error;
+        }
         await wait(Math.min(this.readyPollMs, Math.max(0, deadline - Date.now())));
       }
     }
@@ -169,6 +178,11 @@ export class HttpGatewayClient implements GatewayClient {
       this.checkBinding(status);
       await wait(Math.min(this.readyPollMs, this.remaining(deadline)));
     }
+    const attempt = currentAttempt();
+    if (attempt?.method === "session.close" && !attempt.clientFailure) {
+      attempt.clientFailure = true;
+      attempt.record("DEADLINE_EXCEEDED", "session", "unknown");
+    }
     throw new Error(`device ${this.device.id} did not close its session`);
   }
 
@@ -213,19 +227,77 @@ export class HttpGatewayClient implements GatewayClient {
     if (body !== undefined) headers["content-type"] = "application/json";
     if (this.device.controllerToken) headers.authorization = `Bearer ${this.device.controllerToken}`;
     const target = this.device.engineId ? `${path}?engineId=${encodeURIComponent(this.device.engineId)}` : path;
-    const response = await this.request(`${gatewayUrl}${target}`, {
-      method: "POST",
-      headers,
-      redirect: "error",
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const attempt = currentAttempt();
+    const nonce = newRef();
+    headers["x-reach-client-nonce"] = nonce;
+    const primary = path === "/session/rpc" || path === "/session/credential";
+    const control = path === "/session/open" || path === "/session/renew" ||
+      (path === "/session/close" && attempt?.method === "session.close");
+    // Polling after a close cannot erase the handoff or replace its reference.
+    const capture = attempt && !attempt.clientFailure &&
+      !(attempt.method === "session.close" && attempt.attempted && path === "/session/status");
+    if (capture) {
+      attempt.clientRef = reference(nonce,"client");
+      attempt.localStage = primary ? "reply" : path === "/grants" ? "policy" : "session";
+      attempt.attempted = primary || control;
+      attempt.log("dispatch");
+    }
+    const lost = (cause:unknown) => {
+      if (capture && path !== "/session/status") {
+        attempt.clientFailure = true;
+        attempt.record(cause instanceof DOMException && cause.name === "TimeoutError" ? "DEADLINE_EXCEEDED" : "TRANSPORT_LOST",
+          attempt.localStage,attempt.attempted ? "unknown":"not_sent");
+        attempt.log("response");
+      }
+      throw cause;
+    };
+    let response: Response;
+    try {
+      response = await this.request(`${gatewayUrl}${target}`, {
+        method: "POST",
+        headers,
+        redirect: "error",
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (cause) {
+      return lost(cause);
+    }
     let payload: unknown;
     try {
       payload = await response.json();
     } catch (error) {
-      if (isTransientTransportError(error)) throw error;
+      if (isTransientTransportError(error) || response.ok) return lost(error);
       payload = undefined;
+    }
+    if (capture) {
+      const id = response.headers.get("x-reach-diagnostic-id");
+      const code = response.headers.get("x-reach-diagnostic-code");
+      const stage = stages.find(s => s === response.headers.get("x-reach-diagnostic-stage"));
+      const execution = executions.find(s => s === response.headers.get("x-reach-diagnostic-execution"));
+      const data = payload as { type?:string, error?:string | {code?:string}, state?:string, outcome?:string } | null;
+      const uncertain = data?.state === "unknown" || data?.outcome === "unknown";
+      const failed = !response.ok || !!data?.error || uncertain || data?.outcome === "failure";
+      if (validRef(id) && (primary || failed || (control && path === "/session/close"))) attempt.id = id;
+      if (failed) {
+        attempt.clientFailure = true;
+        // Legacy HTTP failures may carry prose. Compare actual wire codes
+        // (including strict credential errors) before accepting a hint.
+        const bodyCode = typeof data?.error === "string"
+          ? (/^[A-Z][A-Z0-9_]*$/.test(data.error) ? data.error : undefined) : data?.error?.code;
+        if (validRef(id) && stage && execution && code && code === diagnosticCode(code)
+            && !["pending","succeeded"].includes(execution) && (!uncertain || execution === "unknown")
+            && (bodyCode === undefined || bodyCode === code)) {
+          attempt.record(code,stage,execution);
+        } else if (!response.ok) {
+          const legacy = new GatewayHttpError(path,response.status,typeof data?.error==="string"?data.error:"");
+          const rejected = legacy.isRequestRejection || [401,403].includes(response.status);
+          attempt.record(response.status===401?"UNAUTHORIZED":response.status===403?"PERMISSION_DENIED":
+            response.status===408?"DEADLINE_EXCEEDED":rejected?"INVALID_PARAMS":"UPSTREAM_ERROR",
+            response.status===401?"auth":response.status===403?"policy":attempt.localStage,
+            rejected?"rejected":attempt.attempted?"unknown":"not_sent");
+        }
+      }
     }
     if (!response.ok) {
       const payloadError = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>).error : undefined;
@@ -233,7 +305,7 @@ export class HttpGatewayClient implements GatewayClient {
       const message = typeof payloadError === "string" ? payloadError : typeof code === "string" ? code : `Gateway ${path} failed with HTTP ${response.status}`;
       throw new GatewayHttpError(path, response.status, message);
     }
-    if (typeof payload !== "object" || payload === null) throw new Error(`Gateway ${path} returned invalid JSON`);
+    if (typeof payload !== "object" || payload === null) return lost(new Error(`Gateway ${path} returned invalid JSON`));
     return payload as Record<string, unknown>;
   }
 }

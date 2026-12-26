@@ -80,13 +80,18 @@ test("an audit write failure leaves RPC responses unchanged and marks storage un
   const directory = mkdtempSync(join(tmpdir(), "reach-audit-failure-"));
   const store = new ConsoleStore(directory);
   const events = new GatewayEvents();
-  let warnings = 0;
-  const writer = new AuditWriter(store, events, () => { warnings++; }, () => { throw new Error("disk full"); });
+  const warnings: string[] = [];
+  const writer = new AuditWriter(store, events, message => warnings.push(message), () => {
+    throw new Error("disk full\nFORGED_LOG private-storage-sentinel");
+  });
   try {
     assert.deepEqual(await exercise(events), await exercise());
     writer.flush();
     assert.equal(writer.storageHealth, false);
-    assert.equal(warnings, 1);
+    assert.deepEqual(warnings, ["Console audit storage write failed"]);
+    const records = events.replay(0);
+    assert.ok(records.some(event => event.code === "DEADLINE_EXCEEDED" && event.execution === "unknown" && event.diagnosticId));
+    assert.doesNotMatch(JSON.stringify([records, warnings]), /private-storage-sentinel|FORGED_LOG|do not audit|private file content/);
   } finally { writer.close(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

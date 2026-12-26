@@ -1,5 +1,6 @@
+import { legacyActivity } from "./legacy-activity.test-helper.js";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -14,11 +15,11 @@ test("console storage migrates once, persists data and restricts database permis
       try {
         assert.equal(statSync(store.path).mode & 0o777, 0o600);
         assert.equal(store.db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
-        assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 8);
+        assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 9);
         const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' ORDER BY name").all();
         assert.deepEqual(tables.map(row => row.name), ["activity", "client_credentials", "client_permissions", "client_principals", "client_skills", "clients", "console_sessions", "credential_assignments", "engines", "oauth_clients", "oauth_tokens", "recovery_codes", "settings", "skill_inventory", "skill_managed_copies", "skill_releases", "skill_reports", "skill_targets", "users"]);
         const indexes = store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity'").all();
-        assert.deepEqual(indexes.map(row => row.name).sort(), ["activity_client_ts", "activity_engine_ts", "activity_ts"]);
+        assert.deepEqual(indexes.map(row => row.name).sort(), ["activity_client_ts", "activity_diagnostic_id_ts", "activity_engine_ts", "activity_operation_ref_ts", "activity_parent_id_ts", "activity_ts"]);
         if (attempt === 0) store.db.prepare("INSERT INTO settings VALUES (?, ?)").run("theme", "light");
         assert.equal(store.db.prepare("SELECT value FROM settings WHERE key='theme'").get()!.value, "light");
       } finally { store.close(); }
@@ -27,7 +28,7 @@ test("console storage migrates once, persists data and restricts database permis
 });
 
 /** Rebuilds the version-4 single-administrator tables in place of the migrated account tables. */
-const singleAdministratorSchema = `DROP TRIGGER credential_admin_invalid; DROP TRIGGER credential_client_removed; DROP TRIGGER credential_client_revoked; DROP TABLE credential_assignments; DROP TABLE skill_managed_copies; DROP TABLE client_skills; DROP TABLE skill_inventory; DROP TABLE skill_targets; DROP TABLE skill_reports; DROP TABLE skill_releases; DROP TABLE console_sessions; DROP TABLE recovery_codes; DROP TABLE users;
+const singleAdministratorSchema = `${legacyActivity} DROP TRIGGER credential_admin_invalid; DROP TRIGGER credential_client_removed; DROP TRIGGER credential_client_revoked; DROP TABLE credential_assignments; DROP TABLE skill_managed_copies; DROP TABLE client_skills; DROP TABLE skill_inventory; DROP TABLE skill_targets; DROP TABLE skill_reports; DROP TABLE skill_releases; DROP TABLE console_sessions; DROP TABLE recovery_codes; DROP TABLE users;
   CREATE TABLE admin (id INTEGER PRIMARY KEY CHECK (id = 1), password_hash TEXT NOT NULL, totp_secret TEXT NOT NULL, last_totp_step INTEGER NOT NULL DEFAULT -1, created_at INTEGER NOT NULL);
   CREATE TABLE recovery_codes (digest TEXT PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admin(id) ON DELETE CASCADE);
   CREATE TABLE console_sessions (digest TEXT PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admin(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, reauthenticated_at INTEGER NOT NULL);`;
@@ -109,7 +110,7 @@ test("the single administrator migrates to user admin with TOTP, replay state an
     for (let attempt = 0; attempt < 2; attempt++) {
       const reopened = new ConsoleStore(directory);
       try {
-        assert.equal(reopened.db.prepare("PRAGMA user_version").get()!.user_version, 8);
+        assert.equal(reopened.db.prepare("PRAGMA user_version").get()!.user_version, 9);
         const users = reopened.db.prepare("SELECT id,username,username_key,password_hash,role,totp_secret,last_totp_step,disabled,created_at FROM users").all();
         assert.deepEqual(users.map(row => ({ ...row })), [{ id: 1, username: "admin", username_key: "admin", password_hash: "legacy-hash", role: "admin", totp_secret: "LEGACYSECRET", last_totp_step: 77, disabled: 0, created_at: 1000 }]);
         assert.deepEqual(reopened.db.prepare("SELECT digest,user_id FROM recovery_codes ORDER BY digest").all().map(row => ({ ...row })), [{ digest: "code-a", user_id: 1 }, { digest: "code-b", user_id: 1 }]);
@@ -118,4 +119,27 @@ test("the single administrator migrates to user admin with TOTP, replay state an
       } finally { reopened.close(); }
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("upgrade a populated v8 activity ledger and restore its offline backup",()=>{
+  const directory=mkdtempSync(join(tmpdir(),"reach-activity-upgrade-"));
+  try {
+    const before=new ConsoleStore(directory);
+    before.db.exec(legacyActivity + "PRAGMA user_version=8; INSERT INTO activity(ts,event_type) VALUES(1,'rpc.finished');");
+    before.close();
+    const backup=join(directory,"old.db");
+    copyFileSync(before.path,backup);
+    const upgraded=new ConsoleStore(directory);
+    try {
+      assert.equal(upgraded.db.prepare("SELECT diagnostic_id FROM activity").get()!.diagnostic_id,null);
+      upgraded.db.exec("INSERT INTO activity(ts,event_type,execution) VALUES(2,'rpc.finished','unknown')");
+    } finally { upgraded.close(); }
+    copyFileSync(backup,before.path);
+    const restored=new DatabaseSync(before.path);
+    try {
+      assert.equal(restored.prepare("PRAGMA user_version").get()!.user_version,8);
+      assert.equal(restored.prepare("SELECT count(*) AS n FROM activity").get()!.n,1);
+      assert.throws(()=>restored.prepare("SELECT execution FROM activity"));
+    } finally { restored.close(); }
+  } finally {rmSync(directory,{recursive:true,force:true});}
 });

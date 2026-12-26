@@ -126,3 +126,13 @@ Generated setup tokens never appear in logs. Read REACH_DATA_DIR/admin-setup-tok
 HTTP diagnostics log known routes/method/status/duration without queries/dynamic IDs. Engine logs bounded events/stable codes, not upstream bodies. Connector stdout remains JSON-RPC only. Admin audit contains selected metadata/server principal; display labels remain unverified. Diagnostic minimization never changes authorized file/process.logs contents; deliver them only to authorized callers.
 
 Gateway is a trusted relay that sees forwarded RPC content even when audit does not store it. Node runs trusted scripts with system-account permissions; workspace paths do not sandbox scripts.
+
+### Follow a failed RPC into the Engine
+
+Find the diagnostic ID from the first error in Gateway logs. On its dispatch line, copy the derived `hopRef` and look for matching `rpc_stage` records on Engine stderr. Use the stage and reason together. A queue deadline (`queue`, `deadline_exceeded`) prevented execution. An execution success followed by `serialization` / `response_too_large` or `reply` / `send_failed` means local work completed but the result could not be delivered as intended. Even `reply` / `sent` only confirms a local send. At the Vault boundary, `unavailable`, `invalid_receipt` and `outcome_unknown` distinguish different limits on the evidence.
+
+If the hop is missing, check peer versions, frame limits and the dropped count. A missing line cannot prove a write was skipped. Check the revision before writing again.
+
+### Look up one diagnostic reference
+
+In Activity, paste the 32-character reference and choose Find. Open Diagnostics to compare the observed stage, observation and execution. A batch ID finds its child calls. For credentials, search the private operation reference from an authorized row to see related decisions. Exports use the current filters. A successful observation with unknown execution still appears under non-OK results. Older rows may have no evidence. Without console storage, search Gateway service logs directly, then follow the hop as above.

@@ -9,6 +9,7 @@ use std::{
 
 use serde_json::{json, Value};
 
+use super::diagnostics::Trace;
 use super::runtime::Clock;
 use super::transports::{rfc3339_to_epoch_millis, SessionIncoming, SessionTransport};
 use super::{RuntimeEvent, SessionClosureReason, SessionContext, TimeoutPolicy};
@@ -17,7 +18,7 @@ use crate::{RequestEnvelope, SessionDispatcher, SessionMessage, INVALID_PARAMS};
 const MAX_QUEUED_REQUESTS: usize = 16;
 
 pub(super) struct ExecutionControl<'a> {
-    pub queue: VecDeque<String>,
+    pub queue: VecDeque<(String, Option<Trace>)>,
     pub clock: &'a dyn Clock,
     pub timeouts: TimeoutPolicy,
     pub sleep: &'a dyn Fn(Duration),
@@ -36,6 +37,7 @@ impl ExecutionControl<'_> {
         context: &mut SessionContext<'_>,
         dispatcher: &mut SessionDispatcher,
         envelope: &RequestEnvelope,
+        trace: &Trace,
         transport: &mut Box<dyn SessionTransport>,
     ) -> ExecutionResult {
         let cancellation = context.workspace.cancellation();
@@ -52,7 +54,8 @@ impl ExecutionControl<'_> {
         let mut closure = None;
         let mut failure = None;
         let result = std::thread::scope(|scope| {
-            let worker = scope.spawn(|| dispatcher.dispatch(context, envelope, now_ms));
+            let worker =
+                scope.spawn(|| dispatcher.dispatch_traced(context, envelope, now_ms, trace));
             while !worker.is_finished() {
                 let now = self.clock.now_ms();
                 if closure.is_none() {
@@ -67,6 +70,9 @@ impl ExecutionControl<'_> {
                     };
                 }
                 if closure.is_some() {
+                    if !cancellation.is_cancelled() {
+                        trace.record("worker", "cancellation_requested");
+                    }
                     cancellation.cancel();
                     (self.sleep)(Duration::from_millis(1));
                     continue;
@@ -100,13 +106,30 @@ impl ExecutionControl<'_> {
                             continue;
                         }
                         if value.get("type").and_then(Value::as_str) == Some("request") {
+                            let trace = crate::parse_request_envelope(&text)
+                                .ok()
+                                .map(|req| Trace::new(&req));
+                            if let Some(trace) = &trace {
+                                trace.record(
+                                    "queue",
+                                    if self.queue.len() < MAX_QUEUED_REQUESTS {
+                                        "queued"
+                                    } else {
+                                        "full"
+                                    },
+                                );
+                            }
                             if self.queue.len() < MAX_QUEUED_REQUESTS {
-                                self.queue.push_back(text);
+                                self.queue.push_back((text, trace));
                             } else {
                                 let id =
                                     value.get("requestId").and_then(Value::as_str).unwrap_or("");
                                 let reply = json!({"type": "error", "requestId": id, "error": {"code": "TOO_MANY_REQUESTS"}});
-                                if transport.send(&reply.to_string()).is_err() {
+                                let sent = transport.send(&reply.to_string());
+                                if let Some(trace) = trace {
+                                    trace.reply(&sent);
+                                }
+                                if sent.is_err() {
                                     closure = Some(SessionClosureReason::Disconnected);
                                 }
                             }
@@ -254,7 +277,13 @@ mod tests {
             sleep: &std::thread::sleep,
             last_activity_ms: 0,
         };
-        let outcome = execution.dispatch(&mut context, &mut dispatcher, &envelope, &mut transport);
+        let outcome = execution.dispatch(
+            &mut context,
+            &mut dispatcher,
+            &envelope,
+            &Trace::new(&envelope),
+            &mut transport,
+        );
         assert_eq!(outcome.closure, Some(reason));
         if reason == SessionClosureReason::Disconnected {
             assert_eq!(
@@ -325,8 +354,13 @@ mod tests {
                 sleep: &std::thread::sleep,
                 last_activity_ms: 0,
             };
-            let outcome =
-                execution.dispatch(&mut context, &mut dispatcher, &envelope, &mut transport);
+            let outcome = execution.dispatch(
+                &mut context,
+                &mut dispatcher,
+                &envelope,
+                &Trace::new(&envelope),
+                &mut transport,
+            );
             if hit_hard_bound {
                 assert_eq!(outcome.closure, Some(SessionClosureReason::RpcTimeout));
                 assert!(context.is_cancelled());
