@@ -7,13 +7,16 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ConsoleStore } from "../../packages/reach-rpc/dist/console-api/store.js";
+import { legacyActivity } from "../../packages/reach-rpc/dist/console-api/legacy-activity.test-helper.js";
 
 test("rehearse v7 with live WAL and preserve a restorable backup", t => {
   const root = mkdtempSync(join(tmpdir(), "reach-migration-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = new ConsoleStore(root);
   t.after(() => store.close());
-  store.db.exec(`DROP TRIGGER credential_admin_invalid;
+  const currentVersion = store.db.prepare("PRAGMA user_version").get().user_version;
+  store.db.exec(`${legacyActivity}
+    DROP TRIGGER credential_admin_invalid;
     DROP TRIGGER credential_client_removed;
     DROP TRIGGER credential_client_revoked;
     DROP TABLE credential_assignments;
@@ -26,7 +29,7 @@ test("rehearse v7 with live WAL and preserve a restorable backup", t => {
   const result = check("backup");
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /7 -> 8/);
+  assert.equal(result.stdout.trim(), `Verified snapshot and trial migration, schema 7 -> ${currentVersion}`);
   assert.equal(existsSync(join(root, "backup/trial")), false);
   assert.equal(store.db.prepare("PRAGMA user_version").get().user_version, 7);
   store.db.exec("DELETE FROM probe");
