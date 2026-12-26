@@ -1,3 +1,5 @@
+import WebSocket from "ws";
+import { credentialMethods } from "../credential-contract.js";
 import { generateKeyPairSync } from "node:crypto";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -12,14 +14,14 @@ import { AuthRateLimiter, PeerResolver } from "./auth.js";
 import type { IncomingMessage } from "node:http";
 import { execFileSync, spawn } from "node:child_process";
 
-async function fixture(setupToken: string | undefined = "test-setup-token", vault = false) {
+async function fixture(setupToken: string | undefined = "test-setup-token", vault = false, sessionRpcTimeoutMs?: number) {
   const directory = mkdtempSync(join(tmpdir(), "reach-admin-"));
   let now = Date.now();
   const logs: string[] = [];
   const origin = "https://gateway.example.com";
   const controllerToken = "c".repeat(48);
   const gateway = createGateway({ credentialSigningKey: vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: message => logs.push(message), now: () => now,
-    heartbeatIntervalSeconds: 1,
+    heartbeatIntervalSeconds: 1, sessionRpcTimeoutMs,
     authentication: { controllerToken, engineToken: "e".repeat(48), engineId: "engine-a" },
     console: { dataDir: directory, publicOrigin: origin, setupToken, trustedProxies: [], retentionDays: 30 },
   });
@@ -675,7 +677,11 @@ test("skill endpoints audit authentication failures only, once per route", async
 test("credential assignments require a current, recently authenticated admin and a verified origin",async()=>{
   const f=await fixture(undefined,true);
   try {
+    assert.equal((await f.call("vault/lookup", {})).data.code, "SIGN_IN_REQUIRED");
     await f.setup();
+    assert.equal((await f.call("vault/decision", {}, { "x-csrf-token": "wrong" })).data.code, "CSRF_REJECTED");
+    assert.equal((await f.call("vault/lookup", {}, { origin: "https://other.example.test" })).data.code, "CSRF_REJECTED");
+    assert.ok(!f.gateway.events!.replay(0).some(e => e.action === "vault.rejected"));
     const input={principalId:"controller",engineId:"engine-a",consumerId:"synthetic",operation:"login",
       target:"https://login.example.test/",revision:"ab".repeat(32),keyId:"cd".repeat(32),approverId:1};
     const path="vault/assignments";
@@ -691,10 +697,57 @@ test("credential assignments require a current, recently authenticated admin and
     assert.equal((await f.call(path)).data.assignments.length,0);
     await f.call("users",{username:"viewer",password:"a long viewer password",role:"user"});
     f.advance(601000);
+    assert.equal((await f.call("vault/lookup",{})).data.code,"REAUTH_REQUIRED");
     assert.equal((await f.call("vault/decision",{})).data.code,"REAUTH_REQUIRED");
     assert.equal((await f.call(path,input)).data.code,"REAUTH_REQUIRED");
+    const rejected = f.gateway.events!.replay(0).filter(e=>e.action==="vault.rejected");
+    assert.ok(rejected.some(e=>e.code==="VAULT_REVIEW_UNAVAILABLE"));
+    assert.equal(rejected.filter(e=>e.code==="REAUTH_REQUIRED").length,2);
+    assert.ok(rejected.every(e => e.caller?.verified && e.caller.label === "owner"));
+    f.gateway.audit!.flush();
+    const { rows } = (await f.call("activity?clientLabel=owner")).data;
+    assert.equal(rows.filter((row: { code?: string }) => row.code === "REAUTH_REQUIRED").length, 2);
+    assert.ok(!f.gateway.events!.replay(0).some(e=>e.action==="vault.deposit"));
     await f.signInAs("viewer","a long viewer password");
     assert.equal((await f.call(path)).data.code,"ROLE_FORBIDDEN");
     assert.equal((await f.call(path,input)).data.code,"ROLE_FORBIDDEN");
+    assert.equal((await f.call("vault/decision", {})).data.code, "ROLE_FORBIDDEN");
+    assert.deepEqual(f.gateway.events!.replay(0).filter(e => e.action === "vault.rejected"), rejected);
   }finally{await f.close();}
+});
+
+test("credential forwarding distinguishes local deadline, remote error, invalid frame and disconnect", async () => {
+  const f = await fixture(undefined, true, 120);
+  const api = f.gateway.registry.engines.get("engine-a")!.api;
+  const forward = () => api.forwardCredential!("probe", "credential.deposit", {});
+  try {
+    await assert.rejects(forward(), {code:"VAULT_NOT_SENT"});
+    api.open("probe");
+    const response = await fetch(f.base + "/heartbeat", {
+      method: "POST", headers: {authorization:"Bearer " + "e".repeat(48),"content-type":"application/json"},
+      body: JSON.stringify({device:{id:"engine-a"}}),
+    });
+    const lease = await response.json() as { endpoint:string; token:string };
+    const socket = new WebSocket(f.base.replace("http:", "ws:") + lease.endpoint + "?token=" + lease.token);
+    await once(socket, "open");
+    socket.send(JSON.stringify({type:"session.ready",protocol:"reach-rpc",version:"1.0",
+      engineId:"engine-a",sessionId:"probe",methods:["fs.read",...credentialMethods],workspaces:["fixture"]}));
+    for (let n=0; n<50 && !api.status().methods; n++) await new Promise(r=>setTimeout(r,5));
+    await assert.rejects(api.forwardCredential!("probe", "credential.deposit", {}, NaN), { code: "VAULT_NOT_SENT" });
+    const ids = new Set<string>();
+    socket.on("message",data=>{
+      const {requestId} = JSON.parse(data.toString());
+      ids.add(requestId);
+      if (ids.size === 1) socket.send(JSON.stringify({type:"error",requestId,error:{code:"DEADLINE_EXCEEDED"}}));
+      if (ids.size === 2) socket.send(JSON.stringify({type:"response",requestId}));
+      if (ids.size === 4) socket.terminate();
+    });
+    await assert.rejects(forward(), {code:"VAULT_DEVICE_REJECTED"});
+    await assert.rejects(forward(), {code:"VAULT_INVALID_RECEIPT"});
+    const ping = once(socket,"ping",{signal:AbortSignal.timeout(1500)});
+    await assert.rejects(forward(), {code:"VAULT_ACK_TIMEOUT"});
+    await ping;
+    await assert.rejects(forward(), {code:"VAULT_TRANSPORT_LOST"});
+    assert.equal(ids.size, 4);
+  } finally { await f.close(); }
 });

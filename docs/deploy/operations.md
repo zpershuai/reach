@@ -239,3 +239,9 @@ RESTORE_FILES
 Restore service state from that backup. Linux user services use systemctl --user daemon-reload and original name; enabled-runtime needs enable --runtime rather than permanent enable. Mac uses the same saved label/plist. Restore OpenWrt numbered targets only in a private maintenance terminal, rebuilding symlinks from .link; normal rollback uses the same sequence.
 
 Fault fixtures cover files/runtime restoration, disabled/stopped services, initial cleanup, startup failure and retained rollback-failure records. Real launchd/procd/systemd, host Docker and power-loss acceptance are recorded separately; simulated supervisors do not prove target-device success.
+
+### Activity diagnostics upgrade and recovery
+
+Before upgrading from schema 8, stop the writer and take a consistent private backup of the console database and associated state. Schema 9 adds nullable fields and indexes. Verify that historical activity remains readable and a synthetic failure can be found by its diagnostic ID in Activity and filtered exports. With the console disabled, follow the same ID in Gateway logs. Service diagnostic logs are independent of activity retention. Restrict and rotate them according to local policy.
+
+An older Gateway refuses a newer schema. To roll back, stop the writer, preserve the current database privately and account for changes after the snapshot, including revoked credentials. Restore the matching backup and binary together without mixing WAL files across snapshots. Verify authority, stored history and a synthetic read before reopening access.

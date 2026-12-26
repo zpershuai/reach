@@ -134,6 +134,12 @@ Timeouts are positive integer seconds. Raising Engine limits does not raise Gate
 
 See [mcp.md](mcp.md) for all MCP environment variables.
 
+### Optional 30-minute desktop test
+
+Set `REACH_DESKTOP_TEST_ENGINE=desktop-lab` on both Gateway and the Linux Vault, replacing the example with the test Engine ID. Set `REACH_LEASE_SECS=1800`, `REACH_IDLE_SECS=1800` and `REACH_PROCESS_MAX_RUNTIME_MS=1800000` on that Engine. These session and process limits apply to the whole device. Use a desktop consumer built with `--features desktop-test-window`, verify and register its new executable digest, and start the watch with `timeoutMs=1800000`.
+
+Only a one-time `desktop/unlock` grant gets the longer use window. Approval and use share the original request deadline, capped by the Engine lease. Check that the approval page shows this deadline. No status check extends it. After testing, restore the original configuration, consumer and registered digest together.
+
 ## Domain and authentication boundaries
 
 Gateway serves its control interface over one HTTPS domain. Engines use that origin for HTTPS/WSS; no per-Engine domain is required.

@@ -66,11 +66,15 @@ tail -n 80 "$HOME/.local/share/reach/engine-error.log"
 
 ## 会话与心跳
 
+就绪后双方每 15 秒发送一次 Ping，等待匹配的 Pong 最多 10 秒。探测失败或关闭等待超过 10 秒会断开会话。断开无法证明远端清理完毕。请独立核实原操作结果，再申请新会话。建议先升级 Engine，旧版可能把探测计入空闲活动，失联后也可能等到租约到期。
+
 Engine 空闲阶段只有心跳，Controller 发起 open 后，下次心跳才触发 WSS。空闲心跳默认 120 秒，可通过配置调小；因此不能要求选择设备后立即 ready。
 
 session token 单次有效且 30 秒过期。不要复制 token 手动重复连接或把旧 WebSocket 当作可恢复会话。Gateway/Engine 重启、租约到期或旋转后应打开新会话；旧 grant 可能已失效。
 
 多客户端测试前让前一个客户端 `session.close` 或正常退出。不要为排查 409 直接重启生产服务。RPC 队列有上限，文件工具在 Engine 串行执行；大量并发请求可能返回过载或超时，减少并发并检查文件操作耗时。
+
+在活动记录中按诊断请求编号关联控制台操作。例如依次出现 `vault.deposit / VAULT_ACK_TIMEOUT`、`vault.confirm / VAULT_CONFIRMED` 和 `vault.granted`，说明设备在补查时确认了授权，实际使用成功仍需核对 consumed 成功回执。`REAUTH_REQUIRED`、`VAULT_REVIEW_UNAVAILABLE` 表示审批在投递前停止。`VAULT_NOT_SENT` 表示本地拒绝发送，`VAULT_DEVICE_REJECTED` 表示设备返回错误，`VAULT_INVALID_RECEIPT` 表示回执无效。超时或 `VAULT_TRANSPORT_LOST` 后出现 `vault.unknown` 时，投递结果仍未确认。可在 Gateway 日志中查找 `SESSION_PONG_TIMEOUT` 或 `SESSION_CLOSE_TIMEOUT`。切勿自动重试或分享审批链接、标识符与载荷。
 
 ## MCP 启动与工具
 
@@ -122,3 +126,13 @@ Engine 被操作系统强制杀死，或可信脚本主动脱离进程组时，�
 HTTP 诊断仅记录已知路由、方法、状态与耗时，不记录查询参数或动态路径标识。Engine 使用有界事件和稳定错误码，不把上游错误正文复制到日志；Connector stdout 仍专供 JSON-RPC。管理员 activity audit 包含选定元数据与服务端 principal，显示标签仍未验证。诊断压缩不改变授权读取的文件正文或 `process.logs` 返回内容；这些内容只应交付有权限的调用方。
 
 Gateway 是可信中继，能看到所转发的 RPC 内容；审计不保存正文并不意味着 Gateway 看不到正文。Node 执行只适合可信脚本，使用 Engine 账户的系统权限，工作区路径限制不构成脚本沙箱。
+
+### 从第一次 RPC 失败定位到 Engine
+
+在 Gateway 日志中查找首个错误的诊断编号，从 dispatch 行取出 `hopRef`，在 Engine 标准错误流中查找相同编号的 `rpc_stage` 记录。结合 stage 和 reason 判断。排队超时（`queue`、`deadline_exceeded`）表示没有开始执行。执行成功后出现 `serialization` / `response_too_large` 或 `reply` / `send_failed`，表示本地工作已完成，但未按预期返回结果。即使是 `reply` / `sent` 也只能确认本地发送。Vault 阶段的 `unavailable`、`invalid_receipt`、`outcome_unknown` 分别表示本地不可用、回执无效和使用结果未知。
+
+缺少关联记录时，检查两端版本、消息大小限制和 dropped 计数。缺少日志不能证明写入未执行。再次写入前请先核对文件修订号。
+
+### 按诊断编号查询
+
+在活动页面粘贴 32 位诊断编号，点击“查找”，展开“诊断详情”查看阶段、查询结果和执行结果。批次编号可查该批次的各次调用。有权限的用户可以按凭据记录中的操作编号查找关联审批。导出沿用当前筛选条件。查询成功而执行结果未知的记录仍会列入非成功结果。旧记录可能没有诊断信息。未启用控制台存储时，在 Gateway 服务日志按编号查询，再按上文关联 Engine。

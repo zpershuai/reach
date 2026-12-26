@@ -155,3 +155,59 @@ Engine responses MUST fit the shared 1 MiB serialized WebSocket budget, counting
 #### Scenario: Long or heavily escaped file content
 - **WHEN** fs.read would exceed the budget through a long line, UTF-8 bytes or JSON escaping
 - **THEN** a bounded error is returned and subsequent RPCs on that session and another Engine session succeed
+
+### Requirement: Bounded WebSocket failure detection
+The Gateway SHALL probe ready Engine WebSockets with standard Ping frames at least every 15 seconds by default. Only a matching Pong on the same socket within 10 seconds SHALL satisfy the outstanding probe. Probes MUST NOT renew a lease, reset application idle time or acknowledge an RPC.
+
+#### Scenario: Unresponsive peer with no close frame
+- **WHEN** a probe fails to send or the matching Pong deadline passes
+- **THEN** the Gateway stops forwarding, fails outstanding waiters once and releases the failed binding without waiting for the full lease
+- **AND** it reports a transport failure, preserves duplicate protection and requires a fresh Agent open
+
+#### Scenario: Responsive transport with a lost application reply
+- **WHEN** a credential acknowledgment times out while the socket answers probes
+- **THEN** the Gateway checks liveness promptly and preserves the original RPC deadline
+- **AND** a Pong alone neither confirms delivery nor triggers replay
+
+#### Scenario: Probes during application inactivity
+- **WHEN** both peers answer probes but no application activity extends the idle window
+- **THEN** the ordinary idle and lease bounds still apply
+
+### Requirement: Bounded session close and socket isolation
+The Gateway SHALL stop forwarding when close starts and release an unresponsive closing socket within 10 seconds by default, even if control frames continue. Cleanup, replies and timers MUST affect only the socket that owns them.
+
+#### Scenario: Close stalls despite a responsive peer
+- **WHEN** the Agent requests closure and the peer never completes the close handshake
+- **THEN** the binding leaves closing by the close deadline and reports an unconfirmed disconnect without asserting successful remote cleanup
+
+#### Scenario: Stale callbacks after a new open
+- **WHEN** a stale Pong, reply, timer or close callback arrives after a replacement socket becomes ready
+- **THEN** the replacement keeps its timers, pending work and ownership, and other Engines remain unaffected
+
+### Requirement: Gateway forwarding preserves failure provenance
+The Gateway SHALL report liveness, policy, validation, duplicate, capacity, serialization and deadline failures before handoff separately from attempted delivery, local reply expiry, transport loss and valid Engine errors. Controller responses SHALL expose the Gateway reference in `X-Reach-Diagnostic-Id` and bounded code, stage and execution headers for failures without changing HTTP status or application payload.
+
+#### Scenario: Refused before forwarding
+- **WHEN** the deadline is already exhausted, a duplicate arrives, the pending limit is reached or the envelope exceeds the frame limit
+- **THEN** no send or rpc.started occurs, and one terminal record identifies the correct local cause without fabricating a session closure
+
+#### Scenario: Send or reply fails
+- **WHEN** sending was attempted and an asynchronous send failure, missing valid reply or disconnect prevents confirmation
+- **THEN** diagnostics identify the observed cause and uncertain execution, and preserve duplicate protection across teardown
+- **AND** neither a Pong nor a malformed reply establishes success
+
+#### Scenario: Valid Engine error
+- **WHEN** the active socket returns a validated matching error
+- **THEN** diagnostics identify the Engine stage and safe code, separately from local timeout or transport loss
+
+### Requirement: Waiter evidence is isolated
+The Gateway SHALL finalize each waiter once under its owning socket and diagnostic reference. Existing shorter caller deadlines, hard session timeout teardown, deduplication windows and concurrency limits MUST remain enforced.
+
+#### Scenario: Session timeout interrupts other work
+- **WHEN** one session timeout closes a socket with multiple requests outstanding
+- **THEN** the triggering request reports its timeout and other waiters report transport loss with their own references
+- **AND** later timers, callbacks or replies cannot reclassify a settled request or affect a replacement session
+
+#### Scenario: Policy changes after dispatch
+- **WHEN** authorization is withdrawn after handoff and the reply must be withheld
+- **THEN** access remains denied, private data is withheld and operator evidence retains the dispatch without asserting that the operation was prevented

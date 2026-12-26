@@ -1,7 +1,7 @@
 import type { SkillKey } from "../skills.js";
 import { SkillStore, assignRequest, SkillError } from "./skills.js";
 import { randomBytes, randomUUID } from "node:crypto";
-import { parseClientPermissions, type ClientPermission } from "../client-policy.js";
+import { coversEngine, parseClientPermissions, type ClientPermission } from "../client-policy.js";
 import { credentialDigest } from "./credentials.js";
 import type { ConsoleStore } from "./store.js";
 
@@ -18,6 +18,7 @@ export interface AccessClient {
   expiresAt: number | null;
   policyRevision: number;
   legacyGlobal: boolean;
+  allEnginesDefault: boolean;
   reviewRequired: boolean;
   permissions: ClientPermission[];
 }
@@ -65,7 +66,7 @@ export class ClientAccess {
           !this.write("UPDATE client_principals SET policy_revision=policy_revision+1 WHERE id=? AND policy_revision=?").run(id, policyRevision).changes)
         throw new SkillError(409, "SKILL_CONFLICT");
       if (enabled) {
-        if (!client.permissions.some(p => p.engineId === k.engineId && (p.read || p.write || p.execute)) ||
+        if (!coversEngine(client, k.engineId) ||
             !this.skills.confirmed(k.engineId, k) ||
             !this.store.db.prepare("SELECT 1 FROM skill_inventory WHERE engine_id=? AND source=? AND name=? AND revision=?").get(k.engineId,k.source,k.name,k.revision))
           throw new SkillError(409, "SKILL_UNAVAILABLE");
@@ -153,17 +154,16 @@ export class ClientAccess {
     return { client: this.get(id), token };
   }
 
-  approveOAuth(clientId: string, name: string, value: unknown): AccessClient {
-    const permissions = parseClientPermissions(value);
-    if (!permissions.length) throw new ClientAccessError(400, "Select resources and permissions", "CLIENT_PERMISSIONS_REQUIRED");
+  approveOAuth(clientId: string, name: string): AccessClient {
     const id = `oauth:${clientId}`;
     this.store.transaction(() => {
-      this.write(`INSERT INTO client_principals (id,kind,oauth_client_id,display_name,created_at) VALUES (?,'oauth',?,?,?)
-        ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,revoked_at=NULL,policy_revision=policy_revision+1,legacy_global=0,review_required=0`)
+      this.write(`INSERT INTO client_principals (id,kind,oauth_client_id,display_name,created_at,all_engines_default) VALUES (?,'oauth',?,?,?,1)
+        ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,revoked_at=NULL,policy_revision=policy_revision+1,legacy_global=0,review_required=0,
+        all_engines_default=excluded.all_engines_default`)
         .run(id, clientId, this.validateName(name), this.now());
       this.write("DELETE FROM client_skills WHERE principal_id=?").run(id);
       this.write("DELETE FROM credential_assignments WHERE principal_id=?").run(id);
-      this.writePermissions(id, permissions);
+      this.write("DELETE FROM client_permissions WHERE principal_id=?").run(id);
     });
     this.changed(id, "policy");
     return this.get(id);
@@ -197,6 +197,7 @@ export class ClientAccess {
     return Object.freeze({ id: String(row.id), kind: row.kind as AccessClient["kind"], name: String(row.display_name), createdAt: Number(row.created_at),
       revokedAt: row.revoked_at === null ? null : Number(row.revoked_at), expiresAt: row.expires_at === null ? null : Number(row.expires_at),
       policyRevision: Number(row.policy_revision), legacyGlobal: Boolean(row.legacy_global), reviewRequired: Boolean(row.review_required),
+      allEnginesDefault: Boolean(row.all_engines_default),
       permissions: Object.freeze(permissions.map(permission => Object.freeze(permission))) as ClientPermission[] }) as AccessClient;
   }
 
@@ -255,7 +256,7 @@ export class ClientAccess {
     const permissions = parseClientPermissions(value);
     this.store.transaction(() => {
       this.writePermissions(id, permissions);
-      this.write("UPDATE client_principals SET policy_revision=policy_revision+1,legacy_global=0,review_required=0 WHERE id=?").run(id);
+      this.write("UPDATE client_principals SET policy_revision=policy_revision+1,legacy_global=0,review_required=0,all_engines_default=0 WHERE id=?").run(id);
     });
     this.changed(id, "policy");
     return this.get(id);

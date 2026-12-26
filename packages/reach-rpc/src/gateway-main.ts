@@ -49,6 +49,7 @@ function start(): void {
     throw new ConfigurationError("Non-loopback Gateway requires authentication");
   }
   const gateway = createGateway({
+    desktopTestEngine: process.env.REACH_DESKTOP_TEST_ENGINE,
     credentialSigningKey: signingKey(process.env.REACH_VAULT_SIGNING_KEY_FILE),
     console: parseConsoleConfig(process.env, host, port),
     update,

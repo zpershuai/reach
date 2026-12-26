@@ -1,5 +1,6 @@
 import type { HardwareDescriptor } from "./registry.js";
 import { deviceKinds } from "./registry.js";
+import { actions, currentAttempt, executions, stages, validRef, type Attempt } from "../mcp/rpc-diagnostics.js";
 import { boundedMetadata, diagnosticCode, diagnosticRoute } from "../diagnostics.js";
 
 export interface CallerContext {
@@ -15,7 +16,7 @@ export interface CallerContext {
 export type GatewayEventType = "rpc.started" | "rpc.finished" | "rpc.denied" | "session.state" | "engine.heartbeat"
   | "client.connected" | "client.disconnected" | "auth.failed" | "admin.action";
 
-export interface GatewayEventFields {
+export interface GatewayEventFields extends Partial<ReturnType<Attempt["fields"]>> {
   engineId?: string;
   caller?: CallerContext;
   requestId?: string;
@@ -59,6 +60,12 @@ export function controllerCaller(value: string | string[] | undefined): CallerCo
 /** Reconstruct approved event fields so bodies and exception objects cannot enter SSE/audit. */
 export function eventMetadata(fields: GatewayEventFields): GatewayEventFields {
   const result: GatewayEventFields = {};
+  for (const key of ["diagnosticId","parentId","hopRef","operationRef"] as const)
+    if (validRef(fields[key])) result[key] = fields[key];
+  if (fields.diagnosticStage && stages.includes(fields.diagnosticStage)) result.diagnosticStage = fields.diagnosticStage;
+  if (fields.execution && executions.includes(fields.execution)) result.execution = fields.execution;
+  if (fields.nextAction && Object.hasOwn(actions,fields.nextAction)) result.nextAction = fields.nextAction;
+  if (fields.observation && ["ok","denied","error"].includes(fields.observation)) result.observation = fields.observation;
   for (const key of ["engineId", "requestId", "sessionId", "method", "methodClass", "workspace", "path", "script", "processId", "launchId", "outcome", "stage", "status", "ownerLabel", "engineVersion", "enrollmentStatus", "reason", "action"] as const) {
     const value = boundedMetadata(fields[key], key === "path" ? 1024 : 256);
     if (value !== undefined) (result as Record<string, unknown>)[key] = value;
@@ -89,9 +96,17 @@ export class GatewayEvents {
   private readonly listeners = new Set<(event: GatewayEvent) => void>();
   private readonly authFailures = new Map<string, { last: number; count: number }>();
 
-  constructor(private readonly now = Date.now, private readonly logger: (message: string) => void = console.error) {}
+  constructor(private readonly now = Date.now, readonly logger: (message: string) => void = console.error) {}
 
   emit(type: GatewayEventType, fields: GatewayEventFields = {}): GatewayEvent {
+    const attempt = currentAttempt();
+    if (attempt && type.startsWith("rpc.")) {
+      if (type === "rpc.denied" && !attempt.evidence) {
+        attempt.record(fields.code,fields.stage === "route" ? "session" : "policy",attempt.attempted ? "unknown" : "rejected");
+      }
+      fields = { ...attempt.fields(), ...fields };
+      if (type !== "rpc.started") attempt.terminal = true;
+    }
     const event: GatewayEvent = Object.freeze({ ...eventMetadata(fields), id: this.nextId++, ts: this.now(), type });
     this.buffer.push(event);
     if (this.buffer.length > 2000) this.buffer.shift();

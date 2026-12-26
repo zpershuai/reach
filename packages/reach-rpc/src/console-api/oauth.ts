@@ -8,10 +8,6 @@ import { credentialDigest } from "./credentials.js";
 import { MAX_HTTP_BODY_BYTES } from "../gateway-policy.js";
 import type { ConsoleStore } from "./store.js";
 import type { ClientAccess } from "./client-access.js";
-import { parseClientPermissions, type ClientPermission } from "../client-policy.js";
-
-/** Resource rows on the consent page; the parser rejects anything beyond it rather than dropping it. */
-const MAX_CONSENT_ROWS = 128;
 
 const accessTtlMs = 60 * 60 * 1000;
 const refreshTtlMs = 30 * 24 * 60 * 60 * 1000;
@@ -30,6 +26,7 @@ interface ClientRow { id: string; name: string; redirectUris: string[]; authMeth
 
 /** Carried by the approval form, signed by the Gateway, so no server state can be crowded out. */
 interface AuthorizationRequest {
+  approver: string;
   clientId: string;
   redirectUri: string;
   state?: string;
@@ -38,8 +35,6 @@ interface AuthorizationRequest {
 }
 
 interface AuthorizationCode { clientId: string; redirectUri: string; challenge: string; expiresAt: number; revision: number }
-
-export interface OAuthResource { engineId: string; workspaces?: readonly string[] }
 
 class OAuthError extends Error {
   constructor(readonly status: number, readonly error: string, description: string, readonly retryAfter?: number) { super(description); }
@@ -121,7 +116,6 @@ export class OAuthServer {
     private readonly auth: ConsoleAuth,
     private readonly now = Date.now,
     private readonly access?: ClientAccess,
-    private readonly resources: () => readonly OAuthResource[] = () => [],
   ) {
     this.issuer = config.publicOrigin;
     this.resource = `${config.publicOrigin}/mcp`;
@@ -273,6 +267,16 @@ export class OAuthServer {
     if (++bucket.count > registrationsPerPeer) throw new OAuthError(429, "temporarily_unavailable", "Too many registrations; try again later", Math.ceil((bucket.resetAt - now) / 1000));
   }
 
+  private approver() {
+    const admins = this.auth.users.approvalAdmins();
+    if (!admins.length) return undefined;
+    const sole = admins.length === 1 ? admins[0] : undefined;
+    // Pending requests are signed but readable. Bind the form without including account details.
+    const binding = createHmac("sha256", this.requestKey)
+      .update(`default-v1:${sole ? sole.id : "multiple"}`).digest("base64url");
+    return { sole, binding };
+  }
+
   private signRequest(request: AuthorizationRequest): string {
     const payload = Buffer.from(JSON.stringify(request)).toString("base64url");
     return `${payload}.${createHmac("sha256", this.requestKey).update(payload).digest("base64url")}`;
@@ -300,11 +304,12 @@ export class OAuthServer {
     if (params.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) { fail("invalid_request", "PKCE with code_challenge_method=S256 is required"); return; }
     const resource = params.get("resource");
     if (resource !== null && resource.replace(/\/$/, "") !== this.resource && resource.replace(/\/$/, "") !== this.issuer) { fail("invalid_target", "Unknown resource"); return; }
-    if (!this.auth.users.any()) { this.page(response, lang, 503, "notSetup", `<p>${escapeHtml(messages[lang].notSetupNote)}</p>`); return; }
+    const approver = this.approver();
+    if (!approver) { this.page(response, lang, 503, "notSetup", `<p>${escapeHtml(messages[lang].notSetupNote)}</p>`); return; }
     // Keeps an unapproved registration alive while its owner is using it.
     this.store.db.prepare("UPDATE oauth_clients SET last_used_at=? WHERE id=? AND approved_at IS NULL").run(this.now(), client.id);
-    const signed = this.signRequest({ clientId: client.id, redirectUri, state, challenge, expiresAt: this.now() + pendingTtlMs });
-    this.consent(response, lang, signed, client, redirectUri);
+    const signed = this.signRequest({ approver: approver.binding, clientId: client.id, redirectUri, state, challenge, expiresAt: this.now() + pendingTtlMs });
+    this.consent(response, lang, signed, client, redirectUri, approver.sole);
   }
 
   private async decide(request: IncomingMessage, response: ServerResponse, lang: Lang): Promise<void> {
@@ -326,54 +331,38 @@ export class OAuthServer {
       redirect(response, this.callback(pending.redirectUri, { error: "access_denied", error_description: "The Gateway owner denied access", state: pending.state }));
       return;
     }
+    const approver = this.approver();
+    if (!approver || pending.approver !== approver.binding || Object.keys(body).some(key => key.startsWith("permission."))) {
+      this.page(response, lang, 400, "expired", `<p>${escapeHtml(messages[lang].expiredNote)}</p>`);
+      return;
+    }
     const peer = this.auth.peers.resolve(request);
     this.auth.checkLimit(peer);
     // Only admins approve: the role is checked after the password and before any second factor is
     // asked for or consumed, and a read-only account fails exactly like wrong credentials.
-    const check = await this.auth.verifyAccount(peer, "/oauth/authorize", body.username, body.password, body.code, { role: "admin" });
+    const username = approver.sole
+      ? (body.username === undefined || body.username === approver.sole.username ? approver.sole.username : undefined)
+      : body.username;
+    const check = await this.auth.verifyAccount(peer, "/oauth/authorize", username, body.password, body.code, { role: "admin" });
+    if (pending.approver !== this.approver()?.binding || pending.expiresAt <= this.now()) {
+      this.page(response, lang, 400, "expired", `<p>${escapeHtml(messages[lang].expiredNote)}</p>`);
+      return;
+    }
     if (check.status === "totp_required") {
-      this.consent(response, lang, signed, client, pending.redirectUri, "codeRequired");
+      this.consent(response, lang, signed, client, pending.redirectUri, approver.sole, "codeRequired");
       return;
     }
     if (check.status !== "ok") {
-      this.consent(response, lang, signed, client, pending.redirectUri, "wrongCode");
-      return;
-    }
-    const approver = profile(check.user);
-    let permissions: ClientPermission[];
-    try {
-      const rows: unknown[] = [];
-      const indexes = new Set<number>();
-      for (const key of Object.keys(body)) {
-        const match = /^permission\.(\d{1,4})\.(?:engineId|workspace|read|write|execute)$/.exec(key);
-        if (key.startsWith("permission.") && !match) throw new Error("Unknown permission field");
-        if (match) indexes.add(Number(match[1]));
-      }
-      // Every posted row is considered; a row beyond what the page can render is an error, never dropped.
-      if ([...indexes].some(index => index >= MAX_CONSENT_ROWS)) throw new Error("Too many resource rows");
-      for (const index of [...indexes].sort((a, b) => a - b)) {
-        const prefix = `permission.${index}.`;
-        if (!["read", "write", "execute"].some(operation => body[prefix + operation] === "on")) continue;
-        rows.push({ engineId: body[prefix + "engineId"], workspace: body[prefix + "workspace"],
-          read: body[prefix + "read"] === "on", write: body[prefix + "write"] === "on", execute: body[prefix + "execute"] === "on" });
-      }
-      permissions = parseClientPermissions(rows);
-      const resources = this.resources();
-      if (!permissions.length || permissions.some(permission => {
-        const resource = resources.find(resource => resource.engineId === permission.engineId);
-        return !resource || resource.workspaces && !resource.workspaces.includes(permission.workspace);
-      })) throw new Error("Invalid resource selection");
-    } catch {
-      this.consent(response, lang, signed, client, pending.redirectUri, "invalidSelection", 400);
+      this.consent(response, lang, signed, client, pending.redirectUri, approver.sole, "wrongCode");
       return;
     }
     if (!this.access) throw new OAuthError(503, "temporarily_unavailable", "Client policy storage unavailable");
-    const approved = this.access.approveOAuth(client.id, client.name, permissions);
+    const approved = this.access.approveOAuth(client.id, client.name);
     this.store.db.prepare("UPDATE oauth_clients SET approved_at=coalesce(approved_at, ?) WHERE id=?").run(this.now(), client.id);
     for (const [key, value] of this.codes) if (value.expiresAt <= this.now()) this.codes.delete(key);
     const code = randomBytes(32).toString("base64url");
     this.codes.set(credentialDigest(code), { clientId: client.id, redirectUri: pending.redirectUri, challenge: pending.challenge, expiresAt: this.now() + codeTtlMs, revision: approved.policyRevision });
-    this.auth.action(`oauth.authorize:${client.name}`, approver);
+    this.auth.action(`oauth.authorize:${client.name}`, profile(check.user));
     redirect(response, this.callback(pending.redirectUri, { code, state: pending.state }));
   }
 
@@ -477,31 +466,20 @@ export class OAuthServer {
     send(response, 200, {});
   }
 
-  private consent(response: ServerResponse, lang: Lang, id: string, client: ClientRow, redirectUri: string, error?: MessageKey, status = 401): void {
+  private consent(response: ServerResponse, lang: Lang, id: string, client: ClientRow, redirectUri: string, sole: { totpEnabled: boolean } | undefined, error?: MessageKey): void {
     const m = messages[lang];
     const text = (key: MessageKey) => escapeHtml(m[key]);
     const host = new URL(redirectUri).host;
-    let index = 0;
-    const rows = this.resources().flatMap(resource => (resource.workspaces ?? ["", "", ""]).map(workspace => ({ resource, workspace })));
-    const truncated = rows.length > MAX_CONSENT_ROWS;
-    const choices = rows.slice(0, MAX_CONSENT_ROWS).map(({ resource, workspace }) => {
-      const prefix = `permission.${index++}.`;
-      return `<fieldset><legend>${escapeHtml(resource.engineId)}</legend>
-        <input type="hidden" name="${prefix}engineId" value="${escapeHtml(resource.engineId)}">
-        <label>${text("workspace")}<input name="${prefix}workspace" value="${escapeHtml(workspace)}"${workspace ? " readonly" : ""} placeholder="${text("workspacePlaceholder")}"></label>
-        ${["read", "write", "execute"].map(operation => `<label class="choice"><input type="checkbox" name="${prefix}${operation}"> ${text(operation as "read" | "write" | "execute")}</label>`).join("")}</fieldset>`;
-    }).join("") + (truncated ? `<p class="muted">${escapeHtml(m.truncated.replace("{{count}}", String(MAX_CONSENT_ROWS)))}</p>` : "");
-    this.page(response, lang, error ? status : 200, "connect", `
+    this.page(response, lang, error ? 401 : 200, "connect", `
       <p><strong>${escapeHtml(client.name)}</strong> ${text("wants")}</p>
       <p>${text("execution")}</p>
       <p class="muted">${text("returnTo")} <code>${escapeHtml(host)}</code>.</p>
       ${error ? `<p class="error" role="alert">${text(error)}</p>` : ""}
       <form method="post" action="/oauth/authorize">
         <input type="hidden" name="request" value="${escapeHtml(id)}">
-        ${choices || `<p>${text("noEngines")}</p>`}
-        <label>${text("username")}<input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
-        <label>${text("password")}<input type="password" name="password" autocomplete="current-password" required></label>
-        <label>${text("code")}<input name="code" autocomplete="one-time-code" inputmode="text"></label>
+        ${sole ? "" : `<label>${text("username")}<input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>`}
+        <label>${text("password")}<input type="password" name="password" autocomplete="current-password" required${sole ? " autofocus" : ""}></label>
+        ${!sole || sole.totpEnabled || error === "codeRequired" ? `<label>${text("code")}<input name="code" autocomplete="one-time-code" inputmode="text"></label>` : ""}
         <div class="actions">
           <button type="submit" name="decision" value="approve">${text("approve")}</button>
           <button type="submit" name="decision" value="deny" formnovalidate class="secondary">${text("deny")}</button>
@@ -516,7 +494,6 @@ body{font:15px/1.5 system-ui,sans-serif;background:#f6f6f4;color:#1c1c1a;margin:
 main{max-width:420px;margin:0 auto;background:#fff;border:1px solid #e3e3df;border-radius:12px;padding:28px}
 h1{font-size:20px;margin:0 0 12px}.muted{color:#66665f}.error{color:#b42318}
 label{display:block;margin:14px 0 0;font-weight:500}input{display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:9px 10px;border:1px solid #cfcfc9;border-radius:8px;font:inherit}
-fieldset{margin-top:16px;border:1px solid #cfcfc9;border-radius:8px}.choice{display:inline-block;margin-right:12px}.choice input{display:inline;width:auto}
 .actions{display:flex;gap:8px;margin-top:20px}button{flex:1;padding:10px;border-radius:8px;border:1px solid #1c1c1a;background:#1c1c1a;color:#fff;font:inherit;cursor:pointer}
 button.secondary{background:#fff;color:#1c1c1a}code{font-size:13px}
 </style></head><body><main><h1>${escapeHtml(messages[lang][title])}</h1>${content}</main></body></html>`;

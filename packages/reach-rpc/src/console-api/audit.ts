@@ -25,6 +25,7 @@ export function auditInvocation(method: string, params: Record<string, unknown>)
 
 const persistedEvents = new Set(["rpc.finished", "rpc.denied", "auth.failed", "client.connected", "client.disconnected", "admin.action"]);
 const columns = {
+  diagnosticId: "diagnostic_id", parentId: "parent_id", operationRef: "operation_ref", hopRef: "hop_ref", diagnosticStage: "diagnostic_stage", observation: "observation", execution: "execution", nextAction: "next_action",
   ts: "ts", eventType: "event_type", requestId: "request_id", engineId: "engine_id", clientLabel: "client_label", clientType: "client_type", principalId: "principal_id",
   method: "method", methodClass: "method_class", workspace: "workspace", path: "path", script: "script", processId: "process_id", launchId: "launch_id",
   outcome: "outcome", code: "code", stage: "stage", latencyMs: "latency_ms", responseBytes: "response_bytes",
@@ -110,6 +111,14 @@ export class AuditWriter {
 }
 
 export interface AuditRecord {
+  diagnosticId?: string;
+  parentId?: string;
+  operationRef?: string;
+  hopRef?: string;
+  diagnosticStage?: string;
+  observation?: string;
+  execution?: string;
+  nextAction?: string;
   ts: number;
   eventType: string;
   requestId?: string;
@@ -135,6 +144,7 @@ export interface AuditRecord {
 export function auditRecord(event: GatewayEvent): AuditRecord {
   event = { ...eventMetadata(event), id: event.id, ts: event.ts, type: event.type };
   return {
+    diagnosticId: event.diagnosticId, parentId: event.parentId, operationRef: event.operationRef, hopRef: event.hopRef, diagnosticStage: event.diagnosticStage, observation: event.observation, execution: event.execution, nextAction: event.nextAction,
     ts: event.ts, eventType: event.type, requestId: event.requestId, engineId: event.engineId,
     clientLabel: event.caller?.label, clientType: event.caller?.type, principalId: event.caller?.principalId,
     method: event.method ?? event.action, methodClass: event.methodClass,

@@ -112,6 +112,7 @@ mod tests {
         write_claimed: bool,
     ) -> InvocationContext<'a> {
         InvocationContext {
+            trace: None,
             #[cfg(target_os = "linux")]
             vault_socket: None,
             credential: None,
@@ -241,6 +242,7 @@ mod tests {
             "workspace": "fixture", "path": "note.txt", "content": "x", "mode": "create"
         });
         let mut context = InvocationContext {
+            trace: None,
             #[cfg(target_os = "linux")]
             vault_socket: None,
             credential: None,
@@ -297,6 +299,7 @@ mod tests {
             let session = SessionContext::new("s1".into(), 0, 0, &mut workspace);
             let page = {
                 let mut ctx = InvocationContext {
+                    trace: None,
                     #[cfg(target_os = "linux")]
                     vault_socket: None,
                     credential: None,
@@ -320,6 +323,7 @@ mod tests {
         let mut workspace = workspace(dir.path());
         let session = SessionContext::new("s2".into(), 0, 0, &mut workspace);
         let mut ctx = InvocationContext {
+            trace: None,
             #[cfg(target_os = "linux")]
             vault_socket: None,
             credential: None,

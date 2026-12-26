@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { createGateway } from "../gateway.js";
 import { InProcessGatewayClient, type EngineApi } from "../mcp/in-process.js";
+import { Attempt } from "../mcp/rpc-diagnostics.js";
 import { RemoteMcpServer } from "../mcp/remote-server.js";
 import type { CallerContext } from "./events.js";
 
@@ -79,4 +80,28 @@ test("an HTTP MCP session follows a removed and re-enrolled Engine identity", as
   assert.deepEqual(opened, ["original", "replacement"]);
   assert.ok(!messages.at(-1)!.result.isError);
   await remote.shutdown();
+});
+
+test("concurrent requests on a pooled OAuth client keep their own deadlines", async () => {
+  let sessionId: string | undefined;
+  const deadlines: unknown[] = [];
+  const result = { statusCode: 200, payload: {} };
+  const client = new InProcessGatewayClient({
+    status: () => ({ status: sessionId ? "ready" : "none", sessionId, engineVersion: "1" }),
+    open: id => { sessionId = id; return result; },
+    rpc: async body => { deadlines.push(body.deadlineAt); return result; },
+    close: () => result, renew: () => result, grant: () => result,
+  });
+  const now = Date.now();
+  const call = (offset: number) => {
+    const attempt = new Attempt();
+    attempt.deadlineAt = now + offset;
+    return attempt.run(async () => {
+      await client.begin();
+      return client.rpc("fs.read", { workspace: "docs", path: "file" });
+    });
+  };
+  const [expired] = await Promise.all([call(-1), call(5000), call(9000)]);
+  assert.deepEqual(expired.error, { code: "DEADLINE_EXCEEDED" });
+  assert.deepEqual(deadlines, [5000, 9000].map(offset => new Date(now + offset).toISOString()));
 });

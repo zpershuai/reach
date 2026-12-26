@@ -1,3 +1,5 @@
+import { GatewayEvents } from "./console-api/events.js";
+import { currentAttempt } from "./mcp/rpc-diagnostics.js";
 import { McpServer } from "./mcp/server.js";
 import { loadConfig } from "./mcp/config.js";
 import assert from "node:assert/strict";
@@ -96,7 +98,11 @@ test("MCP authenticates every method, validates Origin and only allows unauthent
   await withGateway(async (url) => {
     for (const method of ["POST", "GET", "DELETE"]) {
       for (const token of ["", engineToken, "incorrect"]) {
-        assert.equal((await fetch(`${url}/mcp`, { method, headers: { authorization: `Bearer ${token}` } })).status, 401);
+        const rejected = await fetch(`${url}/mcp`, { method, headers: { authorization: `Bearer ${token}` } });
+        assert.equal(rejected.status,401);
+        const diagnostic = (await rejected.json() as any).error.data;
+        assert.equal(diagnostic.stage,"auth");
+        assert.equal(diagnostic.diagnosticId,rejected.headers.get("x-reach-diagnostic-id"));
       }
     }
     assert.equal((await fetch(`${url}/mcp`, { method: "POST", headers: { ...headers, origin: "https://evil.example" }, body: JSON.stringify(init()) })).status, 403);
@@ -326,6 +332,9 @@ test("MCP respects existing REST ownership, payload limits, session caps and bou
       assert.equal((await c.post({ jsonrpc: "2.0", id: 8, method: "ping" })).status, 429);
       const outcome = await pending;
       assert.match(outcome.value, /^DEADLINE_EXCEEDED:/);
+      const evidence = outcome.result._meta["reach/diagnostic"];
+      assert.deepEqual([evidence.stage,evidence.execution,evidence.nextAction],["reply","unknown","reread"]);
+      assert.ok(outcome.value.includes(evidence.diagnosticId));
       assert.equal(forwarded, 1);
       assert.ok(Date.now() - started < 1000);
       assert.equal((await status(url)).status, "ready");
@@ -466,7 +475,8 @@ test("MCP cannot report another owner's session as closed and preserves local va
     try {
       const invalid = await owner.tool("fs_write", { deviceId: "engine-a", workspace: "default", content: "hi", mode: "create" });
       assert.equal(invalid.result.isError, true);
-      assert.equal(invalid.value, "fs.write requires non-empty workspace and path for a Gateway grant");
+      assert.match(invalid.value, /^INVALID_PARAMS:/);
+      assert.equal(invalid.result._meta["reach/diagnostic"].execution,"rejected");
       assert.equal((await owner.remove()).status, 200);
       assert.deepEqual((await other.tool("session_close", { deviceId: "engine-a" })).value, { closedDeviceId: "engine-a", closed: false, owned: false });
     } finally { engine.terminate(); }
@@ -663,3 +673,77 @@ for (const mode of ["stdio", "remote"] as const) {
     });
   });
 }
+
+test("March response budget preserves partial batch evidence with repeated IDs",async()=>{
+  const logs:string[]=[];
+  await withGateway(async url=>{
+    const c=await client(url,"2025-03-26");
+    await c.notify();
+    await c.tool("pick_device",{deviceId:"engine-a"});
+    const calls:string[]=[];
+    const engine=await mockEngine(url,"engine-a",engineToken,(message,socket)=>{
+      calls.push(message.method);
+      if(calls.length===1) socket.send(JSON.stringify({type:"response",requestId:message.requestId,result:{}}));
+    });
+    try {
+      const read={jsonrpc:"2.0",id:8,method:"tools/call",params:{name:"fs_read",arguments:{deviceId:"engine-a",workspace:"default",path:"file"}}};
+      const response=await c.post([read,read,read]);
+      assert.equal(response.status,408);
+      const d=(await response.json() as any).error.data;
+      assert.equal(d.execution,"unknown");
+      assert.equal(d.nextAction,"inspect");
+      const trace=logs.filter(l=>l.startsWith("{")).map(l=>JSON.parse(l)).filter(row=>row.parentId===d.diagnosticId);
+      assert.equal(new Set(trace.map(r=>r.diagnosticId)).size,3);
+      for (const state of ["succeeded","unknown","not_sent"]) assert.ok(trace.some(r=>r.execution===state));
+      assert.equal(calls.length,2);
+      assert.deepEqual(await c.request("ping"),{});
+    } finally {engine.terminate();}
+  },{logger:line=>logs.push(line),mcp:{responseTimeoutMs:250}});
+});
+
+test("HTTP 408 snapshots do not overwrite an active call or corrupt a late result", async () => {
+  let release!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  let id: string | undefined;
+  let active: ReturnType<typeof currentAttempt>;
+  const ok = {statusCode: 200, payload: {}};
+  const events = new GatewayEvents();
+  const handler = createMcpHttpHandler(new Map([["engine-a", {
+    status: () => ({status: id ? "ready" : "none", sessionId:id, engineVersion:"1"}),
+    open: (session: string) => { id = session; return ok; },
+    close: () => { id = undefined; return ok; }, grant: () => ok, renew: () => ok,
+    rpc: async () => {
+      const a = active = currentAttempt()!;
+      a.attempted = true;
+      await done;
+      if (!a.evidence) a.record(undefined, "engine", "succeeded");
+      events.emit("rpc.finished", { outcome: "ok" });
+      return {statusCode: 200, payload: {type: "response", result: {}}};
+    },
+  }]]), controllerToken, {events, responseTimeoutMs: 150});
+  const server = createServer((request, response) => { void handler.handle(request, response); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const c = await client(`http://127.0.0.1:${address.port}`);
+    await c.notify();
+    await c.tool("fs_write", {deviceId:"engine-a"});
+    const denied = events.replay(0).find(event => event.type === "rpc.denied");
+    assert.equal(denied?.method, "fs.write");
+    assert.equal(denied.engineId, "engine-a");
+    const response = await c.post({jsonrpc:"2.0", id:8, method:"tools/call",
+      params:{name:"fs_read", arguments:{deviceId:"engine-a", workspace:"docs", path:"note"}}});
+    assert.equal(response.status, 408);
+    assert.ok(active?.expired);
+    assert.equal(active.evidence, undefined);
+    assert.equal(response.headers.get("x-reach-diagnostic-id"), active.id);
+    release();
+    assert.deepEqual(await c.request("ping"), {});
+    const terminal = events.replay(0).filter(event => event.diagnosticId === active?.id);
+    assert.deepEqual(terminal.map(e => [e.diagnosticStage, e.execution]), [["engine", "succeeded"]]);
+  } finally {
+    release(); handler.shutdown(); server.close();
+  }
+});

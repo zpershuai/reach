@@ -53,3 +53,68 @@ Reach SHALL record attributed request, decision, revocation and use outcomes usi
 #### Scenario: Target error echoes private input
 - **WHEN** a Consumer error contains a synthetic password and session cookie
 - **THEN** the Agent receives only a stable failure code and safe receipt metadata, and neither value occurs in diagnostics, live activity, persisted audit or exports
+
+### Requirement: Confirm an uncertain deposit before resolving approval
+When the local reply timer expires after forwarding a deposit, the Gateway SHALL attempt at most one signed, read-only status check on the same live authorization before deciding. It MUST limit this check to two additional seconds and the remaining approval and session lifetime. Only a matching, validated granted receipt under unchanged authority SHALL allow a handle. Neither deposit nor invocation may be replayed.
+
+#### Scenario: Lost acknowledgment with a reachable device
+- **WHEN** the deposit reply times out and the original session, policy and approval remain valid with time available
+- **THEN** the Gateway sends one status check without the credential payload, keeping public status depositing without a handle while it waits
+- **AND** a matching granted receipt before the deadline allows the owner to obtain exactly one usable handle through status
+
+#### Scenario: No confirmation
+- **WHEN** confirmation is unavailable, invalid, mismatched, too late or inconclusive
+- **THEN** the decision returns unknown without a handle and requests best-effort revocation where still authorized
+- **AND** neither late replies nor subsequent polling can grant that authorization or initiate another deposit
+
+#### Scenario: Revocation races with confirmation
+- **WHEN** cancellation, expiry, session loss, policy change or assignment replacement wins before the decision commits
+- **THEN** a returned grant cannot displace the newer state or authorize invocation, including after reconnect
+
+#### Scenario: Definitive failure or a request never forwarded
+- **WHEN** the Engine returns an explicit error or the Gateway rejects the deposit before sending it
+- **THEN** the Gateway withholds the handle and does not use a status check to convert the failure into approval
+
+### Requirement: Approval page distinguishes review failures from uncertain delivery
+The approval page MUST distinguish required reauthentication and an unavailable or expired review from an uncertain submitted decision. It SHALL clear sensitive input on interruption and require fresh explicit confirmation after reauthentication. It MUST preserve identical public rejection behavior for missing, stale and unauthorized reviews.
+
+#### Scenario: Reauthentication during approval
+- **WHEN** lookup or decision requires recent authentication
+- **THEN** no deposit is dispatched for that rejected attempt and successful reauthentication loads a fresh review without resubmitting the previous decision
+
+#### Scenario: Review unavailable or decision response lost
+- **WHEN** the server definitively rejects an unavailable review before dispatch
+- **THEN** the page indicates that the review is unavailable without identifying another approver or disclosing a saved credential
+- **AND** if a submitted decision instead loses its response, the page indicates uncertainty and never retries automatically
+
+### Requirement: Credential observation and operation outcomes are independent
+Reach SHALL preserve the validity of a status observation separately from the authorization state and Consumer outcome. A successful observation MUST NOT imply successful use. Public receipt fields, handle restrictions and error vocabulary MUST remain compatible. An unavailable query MUST NOT manufacture a definitive use result.
+
+#### Scenario: Consumed receipt with uncertain outcome
+- **WHEN** a valid status query returns state consumed and outcome unknown
+- **THEN** MCP returns the unchanged receipt as a successful query with separate unknown execution evidence
+- **AND** audit shows a successful observation, unknown execution and a non-success summary with a safe reason
+
+#### Scenario: Pending, failed and successful uses
+- **WHEN** a caller observes an in-progress use or a consumed receipt with failure or success
+- **THEN** operation evidence respectively shows pending, failed or succeeded, and only the last confirms successful use
+
+#### Scenario: Query fails after possible use
+- **WHEN** an authorized status check cannot obtain a valid reply after an invocation
+- **THEN** evidence distinguishes failed observation from unknown use and permits only existing read-only reconciliation without replay
+
+### Requirement: Private credential evidence follows the original authorization
+Only authorized operator evidence SHALL link preparation, valid review, decision, delivery, confirmation, status, invocation and revocation with an independent private operation reference. Each request and internal send MUST remain independently identifiable. Public diagnostics MUST preserve indistinguishable rejection and existing authority boundaries.
+
+#### Scenario: Unavailable preparation
+- **WHEN** preparation fails before sending, loses transport or produces an invalid receipt
+- **THEN** public content keeps the safe credential error and the operator can distinguish the observed causes under its diagnostic reference
+
+#### Scenario: Lost deposit reply
+- **WHEN** an eligible deposit timeout triggers the existing single bounded confirmation
+- **THEN** the operator can relate each distinct send and the final decision to a later authorized status observation
+- **AND** unconfirmed delivery issues no handle and triggers no additional deposit or invocation
+
+#### Scenario: Inaccessible review or authorization
+- **WHEN** a caller supplies a missing, stale or foreign identifier
+- **THEN** the response and diagnostic metadata do not reveal existence or link the rejected attempt to another owner's private operation

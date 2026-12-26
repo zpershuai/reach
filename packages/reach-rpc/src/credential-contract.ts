@@ -126,3 +126,12 @@ export const actionSchemas = {
   cancel: byId,
   invoke: byId.extend({ handle: token }),
 };
+
+// Internal evidence only. Never interpret an Engine-supplied string as a local timer.
+export class CredentialFailure extends Error {
+  constructor(readonly code: "VAULT_NOT_SENT" | "VAULT_ACK_TIMEOUT" | "VAULT_DEVICE_REJECTED" |
+    "VAULT_TRANSPORT_LOST" | "VAULT_INVALID_RECEIPT" | "VAULT_AUTHORITY_LOST" | "VAULT_UNCONFIRMED",
+    readonly deadline?: number) {
+    super(code);
+  }
+}

@@ -33,11 +33,7 @@ The Gateway SHALL record where a request was stopped. An authentication failure 
 - **THEN** an `rpc.denied` event with stage `route` is emitted
 
 ### Requirement: Metadata-only audit content
-Audit records SHALL contain only the following fields:
-- time, request id, Engine id, ingress client label and type;
-- method, and for `fs.*` the workspace and path;
-- for `process.*` the workspace, script, process id and launch id;
-- outcome, code, pipeline stage, latency and response bytes.
+Audit records SHALL contain only time, request and Engine IDs, ingress label and type, authenticated principal ID, event type, method and class, workspace and path for `fs.*`, workspace, script, process and launch IDs for `process.*`, outcome, code, stage, latency, response bytes and the optional diagnostic fields defined below.
 
 Records MUST NOT contain file contents, `content`, `oldString` or `newString`, search patterns, process arguments, process output, tokens or grant ids.
 
@@ -48,6 +44,11 @@ Records MUST NOT contain file contents, `content`, `oldString` or `newString`, s
 #### Scenario: Process launch audit
 - **WHEN** a client calls `process.run` with arguments
 - **THEN** the record contains the script, launch id and resulting process id, and does not contain the arguments
+
+#### Scenario: Diagnostic data crosses audit sinks
+- **WHEN** a caller encounters a timeout after forwarding
+- **THEN** the same safe reference and execution evidence appear in live events, stored activity and exports without credential identifiers, raw nonces or exception text
+- **AND** optional diagnostic fields are limited to diagnostic and parent IDs, private operation and hop references, diagnostic stage, observation, execution and recovery action
 
 ### Requirement: Ingress client attribution
 Each event SHALL include an ingress type and label.
@@ -136,3 +137,44 @@ The Gateway SHALL classify canonical skill calls as `skill`, record policy denia
 #### Scenario: Managed update
 - **WHEN** an administrator publishes a release and changes a device target
 - **THEN** attributed management actions are recorded without the uploaded data
+
+### Requirement: Correlated credential delivery evidence
+The Gateway SHALL record the stage, elapsed time, outcome and allowlisted reason for approval checks, deposit attempts, confirmation and revocation using existing audit fields. Related stages SHALL share a Gateway-generated diagnostic request identifier independent of any credential or capability. Transport failure MUST be distinguishable from an unconfirmed business outcome.
+
+#### Scenario: Timeout followed by successful confirmation
+- **WHEN** a deposit exceeds its reply deadline and a status check confirms the grant
+- **THEN** the audit shows both the original timeout and the successful check under the same diagnostic identifier with separate durations
+- **AND** no duplicate invocation or approval is counted
+
+#### Scenario: Rejection or stalled route
+- **WHEN** approval requires reauthentication, review is unavailable, forwarding fails, the Engine rejects the operation, the receipt fails validation or the session loses liveness
+- **THEN** the operator can distinguish these causes and determine whether forwarding was attempted, without inferring remote execution from a timeout
+
+#### Scenario: Confidentiality across sinks
+- **WHEN** a synthetic test injects secret markers into credentials, untrusted errors, URLs and remote replies
+- **THEN** logs, live events, persisted audit and exports omit those markers, approval locators, raw authorization identifiers, handles, saved references, target URLs, ciphertext and tokens
+- **AND** audit failures do not alter approval or RPC outcomes
+
+### Requirement: One terminal record per RPC attempt
+Each admitted logical RPC SHALL produce exactly one terminal event under normal reporting, including early validation and deadline exits. Operation evidence MUST accompany the existing summary outcome. Failed or unknown observed operations MUST appear in non-OK filters even when the observation succeeded. Existing auth aggregation and asynchronous audit failure handling MUST remain intact.
+
+#### Scenario: Forwarding fails before send
+- **WHEN** a validated RPC exhausts its budget before handoff
+- **THEN** one terminal record identifies the deadline, stage and lack of delivery without a start event
+
+#### Scenario: Multiple credential steps
+- **WHEN** an approval includes a deposit, confirmation and revocation
+- **THEN** each approval step remains separately traceable without inflating tool counts, and late callbacks cannot duplicate terminal records
+
+### Requirement: Authenticated activity correlation
+Signed-in console users SHALL be able to look up exact diagnostic, parent and private operation references and inspect safe stages, observations, execution and next actions. Activity pages, CSV and JSONL MUST apply identical reference filters, access controls, ordering and retention. Older activity MUST remain readable without inferred evidence.
+
+#### Scenario: Find evidence starting with one failure
+- **WHEN** an operator supplies the diagnostic reference from a failed tool and follows a related batch or credential reference
+- **THEN** matching records are discoverable without unrelated RPCs and the same filters work across pages and exports
+- **AND** possession of a reference alone grants no access
+
+#### Scenario: Upgrade and degraded storage
+- **WHEN** old rows lack diagnostic fields or newer audit writes fail
+- **THEN** old rows show missing evidence as unavailable and storage failure preserves RPC behavior and the existing health warning
+- **AND** bounded service diagnostics still provide local correlation when the console is disabled or unavailable

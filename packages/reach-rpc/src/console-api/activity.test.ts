@@ -150,3 +150,39 @@ test("skill filter and both exports exclude reference paths and private content"
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("reference lookup is exact across live, cursor and exported activity",async()=>{
+  const directory=mkdtempSync(join(tmpdir(),"reach-activity-ref-"));
+  const store=new ConsoleStore(directory);
+  const events=new GatewayEvents();
+  const writer=new AuditWriter(store,events);
+  const activity=new ActivityLog(store,()=>30);
+  const operationRef="a".repeat(32), parentId="b".repeat(32);
+  const server=createServer((req,res)=>{
+    void activity.export(res,req.url==="/csv"?"csv":"jsonl",{reference:operationRef},events,"operator");
+  });
+  try {
+    for(const key of ["1","2"]) events.emit("rpc.finished",{diagnosticId:key.repeat(32),operationRef,parentId,
+      observation:"ok",execution:"unknown",diagnosticStage:"credential",nextAction:"credential_status",outcome:"error",
+      hopRef: "private-marker", code: "private-marker\nFORGED_LOG"});
+    events.emit("rpc.finished",{diagnosticId:"invalid-marker",outcome:"ok"});
+    writer.flush();
+    assert.equal(events.replay(0)[2].diagnosticId,undefined);
+    assert.doesNotMatch(JSON.stringify(events.replay(0)), /private-marker|FORGED_LOG/);
+    assert.equal(activity.query({reference:operationRef.slice(1)}).rows.length,0);
+    assert.equal(activity.query({diagnosticId:"1".repeat(32)}).rows.length,1);
+    const first=activity.query({parentId,limit:1});
+    const second=activity.query({operationRef,cursor:first.cursor!,outcome:"not_ok"});
+    assert.equal(second.rows.length,1);
+    assert.equal(second.rows[0].diagnosticId,events.replay(0)[0].diagnosticId);
+    server.listen(0,"127.0.0.1"); await once(server,"listening");
+    const address=server.address(); assert.ok(address && typeof address==="object");
+    for(const format of ["csv","jsonl"]) {
+      const lines: string[]=(await (await fetch(`http://127.0.0.1:${address.port}/${format}`)).text()).trim().split("\n");
+      assert.equal(lines.length,format==="csv"?3:2);
+      assert.doesNotMatch(lines.join(""), /private-marker|FORGED_LOG/);
+      assert.ok(lines.slice(-2).every(line => line.includes("UPSTREAM_ERROR")));
+      assert.ok(lines.slice(-2).every(line=>line.includes(operationRef)&&line.includes("unknown")&&line.includes("credential_status")));
+    }
+  } finally { server.close();activity.close(); writer.close(); store.close();rmSync(directory,{recursive:true,force:true}); }
+});

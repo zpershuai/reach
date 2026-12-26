@@ -93,7 +93,8 @@ mod linux {
         };
         send(&socket, &delivery)?;
         if let Some(command) = delivery {
-            socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+            let timeout = state.lock().unwrap().receipt_timeout(&command.scope);
+            socket.set_read_timeout(Some(timeout))?;
             let receipt: Receipt = recv(&socket)?;
             state.lock().unwrap().complete(
                 &command.scope.authorization_id,
@@ -134,7 +135,9 @@ mod linux {
         }
         rustix::process::umask(rustix::fs::Mode::from_bits_retain(0o117));
         let listener = UnixListener::bind(path)?;
-        let state = Arc::new(Mutex::new(Vault::new(config.gateway_key.clone())));
+        let vault = Vault::new(config.gateway_key.clone())
+            .with_desktop_test_engine(std::env::var("REACH_DESKTOP_TEST_ENGINE").ok());
+        let state = Arc::new(Mutex::new(vault));
         let sweeper = state.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));

@@ -99,6 +99,8 @@ Every mutation requires matching configured Origin and a session CSRF header. Cu
 
 Clients → Client identities & permissions creates, rotates and revokes delegated identities, edits delegated/OAuth resource permissions, and explicitly reviews legacy global access. Credentials appear once; operations require recent reauthentication. Policy changes drain old sessions/tasks. See [Client permissions](client-access.md) for API fields, procedures and database rollback.
 
+Automatic OAuth access appears as “All current and future devices · default · read, write, execute”. Choose **Edit permissions**, add the individual resources and operations to keep, then confirm. Saving replaces the rule and stops automatic access to later devices. Saving an empty list removes all workspace access. Cancel preserves the rule. Use **Revoke identity** to disable the app.
+
 ## Add and manage devices
 
 Devices → Add device asks for a name, unique ID and Linux/macOS/OpenWrt/Docker platform. Save the once-shown token and run the displayed commands using the matching installer, release bundle or static Engine binary. Commands use configured public origin. OpenWrt needs a matching Node bundle; macOS needs a locally built release Engine. Registration is routable immediately and waits for the first valid heartbeat; closing the wizard retains registration.

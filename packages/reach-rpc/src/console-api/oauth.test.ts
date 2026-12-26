@@ -20,17 +20,18 @@ const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { prot
 async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "reach-oauth-"));
   let now = Date.now();
-  const gateway = createGateway({ logger: () => {}, now: () => now, heartbeatIntervalSeconds: 1,
+  const create = () => createGateway({ logger: () => {}, now: () => now, heartbeatIntervalSeconds: 1,
     authentication: { controllerToken: "c".repeat(48), engineToken: "e".repeat(48), engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: "f".repeat(48) }],
     mcp: { sessionIdleMs: options.idleMs },
     console: { dataDir: directory, publicOrigin: origin, setupToken: "setup-token", trustedProxies: [], retentionDays: 30 },
   });
+  let gateway = create();
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
   const address = gateway.address();
   assert.ok(address && typeof address === "object");
-  const base = `http://127.0.0.1:${address.port}`;
+  let base = `http://127.0.0.1:${address.port}`;
 
   // Console setup and a signed-in session for the console API.
   const cookies = new Map<string, string>();
@@ -47,9 +48,12 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
   assert.equal((await consoleCall("setup", { token: "setup-token", username, password })).response.status, 200);
   // Most flows run with the owner's authenticator enabled; setup itself no longer enrols one.
   let secret = "";
+  let recoveryCode = "";
   if (options.totp !== false) {
     secret = (await consoleCall("account/totp/begin", {})).data.secret as string;
-    assert.equal((await consoleCall("account/totp/confirm", { code: totp(secret, now) })).response.status, 200);
+    const enrolled = await consoleCall("account/totp/confirm", { code: totp(secret, now) });
+    assert.equal(enrolled.response.status, 200);
+    recoveryCode = enrolled.data.recoveryCodes[0];
   }
 
   const form = (path: string, values: Record<string, string>, headers: Record<string, string> = {}) => fetch(`${base}${path}`, {
@@ -62,9 +66,7 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
     return response.json() as Promise<Record<string, any>>;
   };
   /** Runs the browser part of the flow and returns the redirect back to the client. */
-  const approve = async (clientId: string, verifier: string, decision = "approve", permissions: Record<string, string> = {
-    "permission.0.engineId": "engine-a", "permission.0.workspace": "docs", "permission.0.read": "on",
-  }) => {
+  const approve = async (clientId: string, verifier: string, decision = "approve", fields: Record<string, string> = {}) => {
     const query = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirectUri, state: "state-1",
       code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource: `${origin}/mcp`, scope: "reach" });
     const page = await fetch(`${base}/oauth/authorize?${query}`);
@@ -74,15 +76,18 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
     assert.match(page.headers.get("content-security-policy")!, /form-action 'self' https:\/\/chatgpt\.com/);
     const html = await page.text();
     assert.match(html, /wants to use this Gateway/);
-    assert.ok(!html.includes(" checked"), "no permissions selected by default");
+    assert.doesNotMatch(html, /permission\.|checkbox|name="username"/);
+    assert.equal(html.includes('name="code"'), !!secret);
+    assert.match(html, /default workspace on all current and future devices/);
+    assert.match(html, /Approving again replaces previous permissions/);
     const request = /name="request" value="([^"]+)"/.exec(html)![1];
-    now += 30_000; // A fresh TOTP step; the setup code was consumed.
-    return form("/oauth/authorize", { request, username, password, ...(secret ? { code: totp(secret, now) } : {}), decision, ...permissions }, { origin });
+    if (secret) now += 30_000; // A fresh TOTP step; the setup code was consumed.
+    return form("/oauth/authorize", { request, password, ...(secret ? { code: totp(secret, now) } : {}), decision, ...fields }, { origin });
   };
   /** Completes authorization for a public client and returns its tokens. */
-  const grant = async (clientId: string, permissions?: Record<string, string>) => {
+  const grant = async (clientId: string) => {
     const verifier = randomBytes(32).toString("base64url");
-    const code = new URL((await approve(clientId, verifier, "approve", permissions)).headers.get("location")!).searchParams.get("code")!;
+    const code = new URL((await approve(clientId, verifier, "approve")).headers.get("location")!).searchParams.get("code")!;
     const response = await form("/oauth/token", { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: redirectUri, code_verifier: verifier });
     assert.equal(response.status, 200);
     return response.json() as Promise<Record<string, any>>;
@@ -90,8 +95,10 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
   const sockets: WebSocket[] = [];
   const ownerStatus = async (engineId = "engine-a") => (await fetch(`${base}/session/status?engineId=${engineId}`, { headers: { authorization: `Bearer ${"c".repeat(48)}` } })).json() as Promise<Record<string, any>>;
   const waitFor = async (check: () => Promise<boolean>) => { for (let n = 0; n < 500; n++) { if (await check()) return; await delay(5); } assert.fail("OAuth fixture did not converge"); };
-  const engine = async (engineId = "engine-a", failFirstClose = false) => {
-    const lease = await (await fetch(`${base}/heartbeat`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${(engineId === "engine-a" ? "e" : "f").repeat(48)}` }, body: JSON.stringify({ device: { id: engineId } }) })).json() as any;
+  const engine = async (engineId = "engine-a", failFirstClose = false, token = (engineId === "engine-a" ? "e" : "f").repeat(48)) => {
+    const calls: string[] = [];
+    const files = new Map<string, string>();
+    const lease = await (await fetch(`${base}/heartbeat`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ device: { id: engineId } }) })).json() as any;
     const socket = new WebSocket(`${base.replace("http:", "ws:")}${lease.endpoint}&token=${lease.token}`);
     sockets.push(socket); await once(socket, "open");
     let closes = 0;
@@ -102,11 +109,18 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
         if (failFirstClose && closes === 1) return;
         socket.send(JSON.stringify({ type: "session.closed", sessionId: lease.sessionId, reason: "agent_requested" })); socket.close();
       }
-      if (message.type === "request") socket.send(JSON.stringify({ type: "response", requestId: message.requestId, result: { content: "fixture", revision: "a".repeat(64) } }));
+      if (message.type === "request") {
+        calls.push(message.method);
+        const { path, content, launchId } = message.params;
+        if (message.method === "fs.write") files.set(path, content);
+        const result = message.method === "process.run" ? { processId: "process-a", launchId, state: "running" }
+          : { content: files.get(path) ?? "fixture", revision: "a".repeat(64) };
+        socket.send(JSON.stringify({ type: "response", requestId: message.requestId, result }));
+      }
     });
-    socket.send(JSON.stringify({ type: "session.ready", protocol: "reach-rpc", version: "1.0", sessionId: lease.sessionId, engineId, workspaces: ["docs"], methods: ["fs.read", "fs.write"] }));
+    socket.send(JSON.stringify({ type: "session.ready", protocol: "reach-rpc", version: "1.0", sessionId: lease.sessionId, engineId, workspaces: ["docs", "default"], processWorkspaces: ["default", "docs"], methods: ["fs.read", "fs.write", "process.run"] }));
     await waitFor(async () => (await ownerStatus(engineId)).status === "ready");
-    return { socket, closes: () => closes };
+    return { socket, calls, closes: () => closes };
   };
   const mcp = async (token: string) => {
     const headers = { ...mcpHeaders, authorization: `Bearer ${token}` };
@@ -117,7 +131,16 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
     const call = (body: unknown) => fetch(`${base}/mcp`, { method: "POST", headers: sessionHeaders, body: JSON.stringify(body) });
     return { call, tool: (name: string, deviceId = "engine-a") => call({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: { deviceId } } }) };
   };
-  return { base, gateway, consoleCall, form, register, approve, grant, engine, ownerStatus, waitFor, mcp, advance: (ms: number) => { now += ms; },
+  const restart = async () => {
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    gateway = create();
+    gateway.listen(0, "127.0.0.1");
+    await once(gateway, "listening");
+    const address = gateway.address();
+    assert.ok(address && typeof address === "object");
+    base = `http://127.0.0.1:${address.port}`;
+  };
+  return { get base() { return base; }, get gateway() { return gateway; }, restart, recoveryCode, consoleCall, form, register, approve, grant, engine, ownerStatus, waitFor, mcp, advance: (ms: number) => { now += ms; },
     close: async () => { for (const socket of sockets) socket.terminate(); await new Promise<void>(resolve => gateway.close(() => resolve())); rmSync(directory, { recursive: true, force: true }); } };
 }
 
@@ -221,30 +244,27 @@ test("OAuth registration rejects unsafe redirect URIs and authorization requires
   } finally { await f.close(); }
 });
 
-test("OAuth approvals require explicit valid resource permissions and persist a read-only principal", async () => {
+test("OAuth rejects old selections and persists automatic access until explicitly restricted", async () => {
   const f = await fixture();
   try {
     const client = await f.register();
     const verifier = randomBytes(32).toString("base64url");
-    const missing = await f.approve(client.client_id, verifier, "approve", {});
-    assert.equal(missing.status, 400); assert.match(await missing.text(), /Select registered Engines/);
+    const obsolete = await f.approve(client.client_id, verifier, "approve", {
+      "permission.0.engineId": "engine-a", "permission.0.workspace": "docs", "permission.0.read": "on",
+    });
+    assert.equal(obsolete.status, 400);
     assert.deepEqual((await f.consoleCall("access-clients")).data.clients, []);
-    const foreign = await f.approve(client.client_id, verifier, "approve", { "permission.0.engineId": "unregistered", "permission.0.workspace": "docs", "permission.0.read": "on" });
-    assert.equal(foreign.status, 400);
-    assert.deepEqual((await f.consoleCall("access-clients")).data.clients, []);
-    // A selection the page cannot have rendered is rejected, never silently dropped.
-    for (const extra of <Record<string, string>[]>[
-      { "permission.0.engineId": "engine-a", "permission.0.workspace": "docs", "permission.0.read": "on", "permission.128.engineId": "engine-a", "permission.128.workspace": "docs", "permission.128.write": "on" },
-      { "permission.0.engineId": "engine-a", "permission.0.workspace": "docs", "permission.0.read": "on", "permission.x.write": "on" },
-    ]) {
-      const rejected = await f.approve(client.client_id, verifier, "approve", extra);
-      assert.equal(rejected.status, 400);
-      assert.deepEqual((await f.consoleCall("access-clients")).data.clients, []);
-    }
     const tokens = await f.grant(client.client_id);
     const clients = (await f.consoleCall("access-clients")).data.clients;
     assert.equal(clients.length, 1);
-    assert.deepEqual(clients[0].permissions, [{ engineId: "engine-a", workspace: "docs", read: true, write: false, execute: false }]);
+    assert.equal(clients[0].allEnginesDefault, true);
+    assert.deepEqual(clients[0].permissions, []);
+    const path = `access-clients/${encodeURIComponent(clients[0].id)}/policy`;
+    const permissions = [{ engineId: "engine-a", workspace: "docs", read: true, write: false, execute: false }];
+    const restricted = await f.consoleCall(path, { permissions }, "PATCH");
+    assert.equal(restricted.data.client.allEnginesDefault, false);
+    assert.deepEqual(restricted.data.client.permissions, permissions);
+    assert.equal((await f.consoleCall(path, { permissions, allEnginesDefault: true }, "PATCH")).response.status, 400);
     assert.equal(clients[0].id, `oauth:${client.client_id}`);
     assert.equal(clients[0].legacyGlobal, false); assert.equal(clients[0].reviewRequired, false);
     const headers = { ...mcpHeaders, authorization: `Bearer ${tokens.access_token}` };
@@ -279,7 +299,7 @@ test("MCP sessions stay bound to the OAuth client that created them across token
     const refreshed = await (await f.form("/oauth/token", { grant_type: "refresh_token", refresh_token: tokensA.refresh_token, client_id: a.client_id })).json() as Record<string, any>;
     assert.equal((await call(refreshed.access_token, ping, sessionId)).status, 200);
     const listed = await (await call(refreshed.access_token, { jsonrpc: "2.0", id: 3, method: "tools/list" }, sessionId)).json() as any;
-    assert.ok(!listed.result.tools.some((tool: any) => ["fs_write", "process_run"].includes(tool.name)));
+    for (const name of ["fs_write", "process_run"]) assert.ok(listed.result.tools.some((tool: any) => tool.name === name));
   } finally { await f.close(); }
 });
 
@@ -310,7 +330,7 @@ for (const action of ["console-revoke", "token-revoke", "refresh-replay"] as con
     try {
       const app = await f.register(); const other = await f.register({ client_name: "Other fixture" });
       const tokens = await f.grant(app.client_id);
-      const otherTokens = await f.grant(other.client_id, { "permission.0.engineId": "engine-b", "permission.0.workspace": "docs", "permission.0.read": "on" });
+      const otherTokens = await f.grant(other.client_id);
       const client = await f.mcp(tokens.access_token); const otherClient = await f.mcp(otherTokens.access_token);
       await client.tool("pick_device"); const engine = await f.engine("engine-a", action === "refresh-replay");
       await otherClient.tool("pick_device", "engine-b"); await f.engine("engine-b");
@@ -369,7 +389,8 @@ test("approval pages follow the console cookie or browser language, including fa
     assert.equal(chinese.headers.get("vary"), "Accept-Language, Cookie");
     const html = await chinese.text();
     assert.match(html, /<html lang="zh-CN">/);
-    for (const text of ["管理员用户名", "密码", "身份验证码或恢复码", "批准", "拒绝"]) assert.ok(html.includes(text));
+    assert.doesNotMatch(html, /name="username"|permission\.|checkbox/);
+    for (const text of ["未来新增设备的 default 工作区", "重新批准会替换", "密码", "身份验证码或恢复码", "批准", "拒绝"]) assert.ok(html.includes(text));
     const english = await fetch(url, { headers: { cookie: "reach_lang=en", "accept-language": "zh-CN" } });
     assert.match(await english.text(), /<html lang="en">/);
     const tampered = await fetch(url, { headers: { cookie: "reach_lang=<script>", "accept-language": "zh-CN" } });
@@ -408,7 +429,7 @@ test("approval needs an enabled admin account; TOTP is asked only when that acco
     const verifier = randomBytes(32).toString("base64url");
     const approved = await f.approve(client.client_id, verifier);
     assert.equal(approved.status, 302);
-    assert.ok(new URL(approved.headers.get("location")!).searchParams.get("code"), "an admin without TOTP approves with username and password");
+    assert.ok(new URL(approved.headers.get("location")!).searchParams.get("code"), "the sole admin without TOTP approves with only a password");
     const actions = f.gateway.events!.replay(0).filter(event => event.type === "admin.action" && event.action === "oauth.authorize:ChatGPT");
     assert.equal(actions.at(-1)?.caller?.label, username);
 
@@ -416,8 +437,7 @@ test("approval needs an enabled admin account; TOTP is asked only when that acco
     const query = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirectUri, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
     const request = /name="request" value="([^"]+)"/.exec(await (await fetch(`${f.base}/oauth/authorize?${query}`)).text())![1];
     const failuresBefore = f.gateway.events!.replay(0).filter(event => event.type === "auth.failed").length;
-    const viewer = await f.form("/oauth/authorize", { request, username: "viewer", password: "a long viewer password", decision: "approve",
-      "permission.0.engineId": "engine-a", "permission.0.workspace": "docs", "permission.0.read": "on" }, { origin });
+    const viewer = await f.form("/oauth/authorize", { request, username: "viewer", password: "a long viewer password", decision: "approve" }, { origin });
     assert.equal(viewer.status, 401);
     assert.equal(viewer.headers.get("location"), null, "no code is issued to a read-only account");
     assert.match(await viewer.text(), /cannot approve applications/);
@@ -432,8 +452,153 @@ test("an admin with TOTP who omits the code is asked for it and no code is issue
     const verifier = randomBytes(32).toString("base64url");
     const query = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirectUri, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
     const request = /name="request" value="([^"]+)"/.exec(await (await fetch(`${f.base}/oauth/authorize?${query}`)).text())![1];
-    const missing = await f.form("/oauth/authorize", { request, username, password, decision: "approve", "permission.0.engineId": "engine-a", "permission.0.workspace": "docs", "permission.0.read": "on" }, { origin });
+    const missing = await f.form("/oauth/authorize", { request, password, decision: "approve" }, { origin });
     assert.equal(missing.headers.get("location"), null);
     assert.match(await missing.text(), /uses an authenticator/);
+  } finally { await f.close(); }
+});
+
+test("approval binds the enabled admin mode and rejects stale forms", async () => {
+  const f = await fixture({ totp: false });
+  try {
+    const client = await f.register();
+    const query = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirectUri,
+      code_challenge: createHash("sha256").update("v".repeat(43)).digest("base64url"), code_challenge_method: "S256" });
+    const page = async (multiple: boolean) => {
+      const html = await (await fetch(`${f.base}/oauth/authorize?${query}`)).text();
+      assert.equal(html.includes('name="username"'), multiple);
+      assert.doesNotMatch(html, /permission\.|engine-a|engine-b/);
+      return /name="request" value="([^"]+)"/.exec(html)![1];
+    };
+    const submit = (request: string, fields: Record<string, string> = {}) =>
+      f.form("/oauth/authorize", { request, password, decision: "approve", ...fields }, { origin });
+    const first = await page(false);
+    const second = await f.consoleCall("users", { username: "another", password, role: "admin" });
+    assert.equal(second.response.status, 201);
+    assert.equal((await submit(first)).status, 400);
+    const named = await page(true);
+    assert.equal((await submit(named)).status, 401);
+    assert.equal((await submit(named, { username: "another" })).status, 302);
+    assert.equal(f.gateway.events!.replay(0).filter(e => e.action === "oauth.authorize:ChatGPT").at(-1)?.caller?.label, "another");
+    assert.equal((await f.consoleCall(`users/${second.data.user.id}`, { disabled: true }, "PATCH")).response.status, 200);
+    assert.equal((await submit(named, { username })).status, 400);
+    const sole = await page(false);
+    assert.equal((await submit(sole, { username: "another" })).status, 401);
+    assert.equal((await submit(sole)).status, 302);
+  } finally { await f.close(); }
+});
+
+test("sole admin can supply a recovery code exactly once", async () => {
+  const f = await fixture();
+  try {
+    const app = await f.register();
+    const verifier = randomBytes(32).toString("base64url");
+    for (const status of [302, 401]) {
+      assert.equal((await f.approve(app.client_id, verifier, "approve", { code: f.recoveryCode })).status, status);
+    }
+  } finally { await f.close(); }
+});
+
+test("the consent form works unchanged with zero devices and beyond the old row cap", async () => {
+  const f = await fixture({ totp: false });
+  try {
+    f.gateway.registry.retainSeeds(new Set());
+    assert.equal(f.gateway.registry.apis.size, 0);
+    const app = await f.register();
+    const verifier = randomBytes(32).toString("base64url");
+    assert.equal((await f.approve(app.client_id, verifier)).status, 302);
+    for (let i = 0; i < 130; i++) f.gateway.registry.add(`device-${i}`, "Example");
+    assert.equal((await f.approve(app.client_id, verifier)).status, 302);
+    const [client] = (await f.consoleCall("access-clients")).data.clients;
+    assert.equal(client.allEnginesDefault, true);
+    assert.deepEqual(client.permissions, []);
+  } finally { await f.close(); }
+});
+
+test("the same MCP session reaches default on existing and later devices and loses removed devices", async () => {
+  const f = await fixture({ totp: false });
+  try {
+    const app = await f.register();
+    const tokens = await f.grant(app.client_id);
+    const client = await f.mcp(tokens.access_token);
+    const call = async (name: string, args: Record<string, string> = {}) => {
+      const response = await client.call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } });
+      assert.equal(response.status, 200);
+      return (await response.json() as any).result;
+    };
+    const value = async (name: string, args?: Record<string, string>) => {
+      const result = await call(name, args);
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    const ids = async () => (await value("list_devices")).devices.map((device: { id: string }) => device.id).sort();
+    assert.deepEqual(await ids(), ["engine-a", "engine-b"]);
+    for (const deviceId of ["engine-a", "later"]) {
+      const token = deviceId === "later" ? f.gateway.registry.add(deviceId, "Later").token : undefined;
+      if (token) assert.deepEqual(await ids(), ["engine-a", "engine-b", "later"]);
+      await client.tool("pick_device", deviceId);
+      const engine = await f.engine(deviceId, false, token);
+      const workspaces = await value("list_workspaces", { deviceId });
+      assert.deepEqual(workspaces.workspaces, ["default"]);
+      assert.deepEqual(workspaces.processWorkspaces, ["default"]);
+      const file = { deviceId, workspace: "default", path: "example.txt" };
+      await value("fs_write", { ...file, content: deviceId, mode: "create" });
+      assert.equal((await value("fs_read", file)).content, deviceId);
+      const run = { deviceId, workspace: "default", script: "example.mjs", launchId: "job-1" };
+      assert.equal((await value("process_run", run)).state, "running");
+      for (const name of ["fs_read", "fs_write", "process_run"]) {
+        const result = await call(name, { ...(name === "process_run" ? run : file), workspace: "docs" });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /PERMISSION_DENIED/);
+      }
+      assert.deepEqual(engine.calls, ["fs.write", "fs.read", "process.run"]);
+    }
+    f.gateway.registry.remove("later");
+    assert.deepEqual(await ids(), ["engine-a", "engine-b"]);
+    assert.equal((await client.tool("list_workspaces", "later")).status, 404);
+  } finally { await f.close(); }
+});
+
+test("restrictions persist across refresh and restart until explicit approval and retire old authority", async () => {
+  const f = await fixture({ totp: false });
+  try {
+    const app = await f.register();
+    const other = await f.grant((await f.register()).client_id);
+    const tokens = await f.grant(app.client_id);
+    const verifier = randomBytes(32).toString("base64url");
+    const pending = await f.approve(app.client_id, verifier);
+    const code = new URL(pending.headers.get("location")!).searchParams.get("code")!;
+    const client = await f.mcp(tokens.access_token);
+    await client.tool("pick_device");
+    await f.engine();
+    const post = (token: string, path: string, body: unknown) => fetch(f.base + path, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+    });
+    const grant = await (await post(tokens.access_token, "/grants", { workspace: "default", path: "x", methods: ["fs.write"] })).json() as any;
+    assert.ok(grant.grantId);
+    const path = `access-clients/${encodeURIComponent("oauth:" + app.client_id)}`;
+    const permissions = [{ engineId: "engine-a", workspace: "docs", read: true, write: false, execute: false }];
+    assert.equal((await f.consoleCall(path + "/policy", { permissions }, "PATCH")).response.status, 200);
+    await f.waitFor(async () => (await f.ownerStatus()).status === "none");
+    const stale = await f.form("/oauth/token", { grant_type: "authorization_code", code, client_id: app.client_id, redirect_uri: redirectUri, code_verifier: verifier });
+    assert.equal((await stale.json() as any).error, "invalid_grant");
+    const rotated = await (await f.form("/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: app.client_id })).json() as any;
+    assert.ok(rotated.access_token);
+    await f.restart();
+    const limited = await f.mcp(rotated.access_token);
+    assert.equal((await limited.tool("pick_device", "engine-b")).status, 404);
+    assert.deepEqual((await f.consoleCall(path)).data.client.permissions, permissions);
+    const renewed = await f.grant(app.client_id);
+    const restored = await f.mcp(renewed.access_token);
+    await restored.tool("pick_device");
+    const engine = await f.engine();
+    const write = await post(renewed.access_token, "/session/rpc", { requestId: "old-grant", method: "fs.write",
+      params: { workspace: "default", path: "x", mode: "create", content: "sample" }, permission: grant });
+    assert.equal((await write.json() as any).error.code, "PERMISSION_DENIED");
+    assert.deepEqual(engine.calls, []);
+    assert.equal((await f.consoleCall(path)).data.client.allEnginesDefault, true);
+    assert.equal((await f.consoleCall(path, undefined, "DELETE")).response.status, 200);
+    assert.equal((await restored.tool("list_workspaces")).status, 401);
+    assert.equal((await (await f.mcp(other.access_token)).tool("list_devices")).status, 200);
   } finally { await f.close(); }
 });

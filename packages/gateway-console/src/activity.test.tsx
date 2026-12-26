@@ -236,3 +236,25 @@ it("restores the unauthenticated filter in queries and exports and removes it wh
   expect(location.search).toBe("");
   await waitFor(() => expect(api).toHaveBeenLastCalledWith("activity?"));
 });
+
+it("finds private operation evidence and distinguishes a successful observation from unknown execution", async () => {
+  const ref = "a".repeat(32);
+  const data = snapshot();
+  history.replaceState(null, "", "/console/activity");
+  vi.mocked(api).mockResolvedValue({ rows: [
+    {id: 90, ts: 2000, eventType: "rpc.finished", diagnosticId: "b".repeat(32),
+      operationRef: ref, observation: "ok", execution: "unknown", outcome: "error", code: "OPERATION_UNKNOWN"},
+    {id: 91, ts: 1000, eventType: "rpc.finished", outcome: "ok"}
+  ], cursor: null });
+  render(<ActivityView snapshot={data} />);
+  const search = screen.getByLabelText("Diagnostic, batch or operation ID");
+  fireEvent.input(search, { target: { value: "  " + ref + "  " } });
+  fireEvent.submit(search.closest("form")!);
+  await waitFor(() => expect(api).toHaveBeenCalledWith("activity?reference=" + ref));
+  fireEvent.click(await screen.findByText("Diagnostics"));
+  expect(screen.getByText(ref)).toBeVisible();
+  expect(screen.getByText("Observation")).toBeVisible();
+  expect(screen.getByText("Unknown")).toBeVisible();
+  expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+  expect(screen.getByText("Export CSV").getAttribute("href")).toContain(ref);
+});

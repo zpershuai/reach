@@ -1,3 +1,5 @@
+import { Attempt, currentAttempt } from "./rpc-diagnostics.js";
+import { projectToolResult } from "./result.js";
 import { MCP_VERSION } from "./version.js";
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -17,7 +19,12 @@ function isRequest(value: unknown): value is JsonRpcRequest {
 }
 
 function error(id: JsonRpcId, code: number, message: string): Record<string, unknown> {
-  return { jsonrpc: "2.0", id, error: { code, message } };
+  const a = currentAttempt()!;
+  const data = a.evidence && a.evidence.execution !== "succeeded" ? a.evidence
+    : code === -32603 ? a.record("INTERNAL_ERROR", "response", a.attempted ? "unknown" : "not_sent")
+    : a.record(code === -32601 ? "METHOD_NOT_FOUND" : "INVALID_PARAMS", "validation", "rejected");
+  a.log("response");
+  return { jsonrpc: "2.0", id, error: { code, message, data } };
 }
 
 interface ProtocolOptions {
@@ -38,6 +45,8 @@ export class McpProtocol {
     private readonly options: ProtocolOptions = {},
   ) {}
   public async receive(value: unknown): Promise<void> {
+    const attempt = currentAttempt();
+    if (!attempt) return new Attempt().run(() => this.receive(value));
     if (!isRequest(value)) {
       this.send(error(null, -32600, "Invalid Request"));
       return;
@@ -51,7 +60,7 @@ export class McpProtocol {
       }
     } catch (cause) {
       if (!isNotification) {
-        this.send(error(value.id ?? null, this.errorCode(cause), cause instanceof Error ? cause.message : "Internal error"));
+        this.send(error(value.id ?? null, this.errorCode(cause), this.errorCode(cause) === -32601 ? "Method not found" : "Invalid or failed MCP request"));
       }
     }
   }
@@ -89,7 +98,15 @@ export class McpProtocol {
         return { tools: this.tools() };
       case "tools/call":
         this.requireInitialized();
-        return this.call(request.params);
+        {
+          const a = currentAttempt()!;
+          const name = (request.params as {name?:unknown})?.name;
+          if (typeof name === "string") {
+            const aliases: Record<string,string> = {list_skills:"skill.list",get_skill:"skill.get",read_skill_file:"skill.read_file"};
+            a.method = Object.hasOwn(aliases,name) ? aliases[name] : name.replace(/^(fs|credential|process|session)_/,"$1.");
+          }
+          return projectToolResult(a,await this.call(request.params),request.params);
+        }
       default:
         throw new Error(`Method not found: ${request.method}`);
     }

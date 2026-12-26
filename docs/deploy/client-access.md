@@ -2,7 +2,7 @@
 
 English | [简体中文](client-access_cn.md)
 
-Gateway has one administrator who manages independent delegated/OAuth client identities; this is not a multi-user account system. Labels, `X-Reach-Client`, MCP `clientInfo` and identity fields in request bodies are display metadata and grant no authority. REST, HTTP MCP and stdio Connector calls all pass the same Gateway policy checks.
+Gateway administrators manage independent delegated and OAuth identities. Labels, `X-Reach-Client`, MCP `clientInfo` and identity fields in request bodies are display metadata and grant no authority. REST, HTTP MCP and stdio Connector calls all pass the same Gateway policy checks.
 
 ## Credential responsibilities
 
@@ -38,7 +38,7 @@ Delegated/OAuth administration requires `REACH_DATA_DIR`. Credentials are stored
 
 Save as private `.reach/devices.json`, run `chmod 600 .reach/devices.json` and point `REACH_MCP_DEVICES_FILE` to it. The historical field name does not grant Owner authority. Local Connector tool lists are not security boundaries; Gateway checks actual credentials.
 
-OAuth applications use the [MCP OAuth flow](mcp.md). Approval requires an administrator username and password, a fresh TOTP or recovery code when that account has an authenticator, and explicit Engine/workspace/operation selection. No selection issues no code. Connected Engine workspaces come from reported names; offline/unreported ones require the exact configured name, ultimately checked by Engine. New approvals never inherit legacy-global authority; reapproval replaces existing policy with explicit selections.
+In the [MCP OAuth flow](mcp.md), the sole enabled admin enters a password. Multiple enabled admins also enter a username. Enrolled accounts additionally require a fresh TOTP or unused recovery code. Approval or reapproval replaces the previous policy with read, write and execute on `default` on every current and future registered device and clears existing skill and credential assignments. Token refresh preserves the current policy.
 
 ## Operation mapping and discovery
 
@@ -48,7 +48,11 @@ OAuth applications use the [MCP OAuth flow](mcp.md). Approval requires an admini
 | write | `fs.write`, `fs.edit` |
 | execute | `process.run`, `process.status`, `process.logs`, `process.list`, `process.stop` |
 
-Permissions are independent; write/execute imply no read. Resources match exact Engine ID/workspace without wildcards. Device discovery lists accessible Engines only; workspace/method/version/process results follow current policy. Inaccessible and nonexistent Engines return identical 404 shapes without disclosing another device's metadata.
+For individual policies, select each operation independently and match exact Engine IDs and workspace names without wildcards. A read grant for `engine-a/docs` gives no access to `engine-b`.
+
+The automatic OAuth rule makes every registered Engine visible, including offline devices. A later registration becomes visible with the same token. Only the exact workspace `default` is available. An Engine reporting only `docs` has no accessible workspace under this rule. Removal ends access. Legacy global access covers other workspaces as well. Skills and credential requests still require separate assignments for scoped clients.
+
+Device discovery lists accessible Engines only; workspace/method/version/process results follow current policy. Inaccessible and nonexistent Engines return identical 404 shapes without disclosing another device's metadata.
 
 Execute additionally requires local Engine workspace execution. Gateway policy/grants cannot enable locally disabled execution. Node scripts run with the Engine account's OS access to system resources; workspace APIs do not sandbox arbitrary code. A client allowed to write scripts may alter code another trusted client later executes: assess both trust relationships.
 
@@ -106,11 +110,15 @@ URL-encode `:id`, e.g. `client%3A...` or `oauth%3A...`. Complete permission shap
 
 `expiresAt` is a future safe-integer JSON number, not a date string. All permission booleans must be present/boolean. Duplicate resources, unknown fields, null policies and wildcards are rejected without partial writes. Omitted create permissions mean an empty array; explicit null is invalid. Details include `kind`, `name`, `expiresAt`, `revokedAt`, `policyRevision`, `legacyGlobal`, `reviewRequired`. Names affect display only.
 
+Lists and details include the read-only field `allEnginesDefault`. Automatic access returns `"allEnginesDefault": true, "legacyGlobal": false, "permissions": []`. Saving individual permissions, even an empty list, turns the rule off. With both flags false an empty array gives no workspace access.
+
 ## Upgrades and rollback
 
 Before upgrading, stop the test Gateway and save consistent SQLite/private-configuration backups. For active WAL databases do not copy only `reach.db`; use SQLite backup API or stop/copy the whole directory. Documentation cleanup must not rotate production credentials or start/stop existing services.
 
 Schema migration 3 transactionally creates identity/credential/policy tables and maps only previously approved (`approved_at` non-null) OAuth clients to `legacy-global`, `review_required`. Unapproved registrations gain nothing. Administrator, Owner/Engine credentials and OAuth digests remain. Repeated starts do not remigrate; failure rolls back tables/version.
+
+Schema 10 initializes the new flag to false and preserves existing policies. Upgrade the console and Gateway together. On rollback, reconcile and reapply revocations and restrictions since the snapshot before restoring access.
 
 Review every **Review required** entry. Prefer **Edit permissions** to restrict; if global access is necessary, **Review global access** explicitly acknowledges Owner-equivalent risk. Confirmation clears only the review flag, not global authority. Public readiness acceptance must leave no unreviewed legacy grants.
 

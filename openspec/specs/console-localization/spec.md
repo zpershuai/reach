@@ -95,7 +95,7 @@ Every JSON error response under `/api/console/` SHALL include a stable, machine-
 - **THEN** the response still carries `code` `REAUTH_REQUIRED`
 
 ### Requirement: Localized OAuth approval page
-The Gateway SHALL render the `/oauth/authorize` approval page, including its validation messages, in `zh-CN` or `en`. It MUST use the console language cookie when that cookie holds a supported language, otherwise the request's `Accept-Language`, otherwise `en`. The page's `lang` attribute MUST match. Fields, security headers and approval behavior MUST NOT change.
+The Gateway SHALL render the `/oauth/authorize` approval page, including its validation messages, in `zh-CN` or `en`. It MUST use the console language cookie when that cookie holds a supported language, otherwise the request's `Accept-Language`, otherwise `en`. The page's `lang` attribute MUST match. Both languages MUST give the same scope, execution warning and conditional credential prompts. Locale MUST NOT affect fields, security headers or approval behavior.
 
 #### Scenario: Chinese browser approves an app
 - **WHEN** a browser sending `Accept-Language: zh-CN,zh;q=0.9` with no language cookie opens an authorization request
@@ -108,6 +108,11 @@ The Gateway SHALL render the `/oauth/authorize` approval page, including its val
 #### Scenario: Wrong code in Chinese
 - **WHEN** the approval page is in Chinese and the owner submits a wrong authentication code
 - **THEN** the page re-renders in Chinese with a Chinese error message and the failure still counts toward rate limiting
+
+#### Scenario: Scope is clear in either language
+- **WHEN** the approval form opens or re-renders after a failed attempt in either supported language
+- **THEN** it describes read, write and execute on `default` on current and future devices in that language, keeping the workspace name literal
+- **AND** it shows no instructions to select resources or enter a workspace
 
 ### Requirement: Language cookie is non-sensitive
 The console language cookie SHALL hold only a supported language tag. It MUST be readable by the Gateway on same-origin requests. The Gateway MUST ignore any other value. The cookie MUST NOT affect authentication, authorization or CSRF decisions.

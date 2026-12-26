@@ -30,11 +30,27 @@ export function parseClientPermissions(value: unknown): ClientPermission[] {
   return permissions;
 }
 
-export function permits(permissions: readonly ClientPermission[], engineId: string, workspace: string, method: string): boolean {
-  const operation = operationClass(method);
-  return operation !== undefined && permissions.some(permission => permission.engineId === engineId && permission.workspace === workspace && permission[operation]);
+export interface WorkspacePolicy {
+  readonly allEnginesDefault: boolean;
+  readonly permissions: readonly ClientPermission[];
 }
 
-export function visibleWorkspaces(permissions: readonly ClientPermission[], engineId: string): string[] {
-  return permissions.filter(permission => permission.engineId === engineId && (permission.read || permission.write || permission.execute)).map(permission => permission.workspace);
+export function permits(policy: WorkspacePolicy, engineId: string, workspace: string, method: string): boolean {
+  const operation = operationClass(method);
+  if (!operation) return false;
+  if (policy.allEnginesDefault) return workspace === "default";
+  return policy.permissions.some(p => p.engineId === engineId && p.workspace === workspace && p[operation]);
+}
+
+export function allowsOperation(policy: WorkspacePolicy, operation: OperationClass, engineId?: string): boolean {
+  return policy.allEnginesDefault || policy.permissions.some(p => (engineId === undefined || p.engineId === engineId) && p[operation]);
+}
+
+export function coversEngine(policy: WorkspacePolicy, engineId: string): boolean {
+  return policy.allEnginesDefault || policy.permissions.some(p => p.engineId === engineId && (p.read || p.write || p.execute));
+}
+
+export function visibleWorkspaces(policy: WorkspacePolicy, engineId: string): string[] {
+  if (policy.allEnginesDefault) return ["default"];
+  return policy.permissions.filter(permission => permission.engineId === engineId && (permission.read || permission.write || permission.execute)).map(permission => permission.workspace);
 }

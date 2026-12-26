@@ -260,6 +260,7 @@ impl EngineRuntime {
     /// Drive the Runtime until shutdown or the process is interrupted. `run`
     /// is the production entry point; tests drive `step()` for determinism.
     pub fn run(&mut self) -> Result<(), String> {
+        super::diagnostics::start();
         loop {
             match self.step()? {
                 StepOutcome::Continue => {}
@@ -577,9 +578,9 @@ impl EngineRuntime {
                 break 'drive SessionClosureReason::IdleTimeout;
             }
 
-            let incoming = match execution.queue.pop_front() {
-                Some(text) => Ok(SessionIncoming::Text(text)),
-                None => transport.recv(),
+            let (incoming, queued_trace) = match execution.queue.pop_front() {
+                Some((text, trace)) => (Ok(SessionIncoming::Text(text)), trace),
+                None => (transport.recv(), None),
             };
             match incoming {
                 Ok(SessionIncoming::Text(text)) => {
@@ -591,6 +592,7 @@ impl EngineRuntime {
                         &mut dispatcher,
                         transport,
                         &text,
+                        queued_trace,
                         now_ms,
                         timeouts.max_lease().as_millis() as i64,
                         &mut execution,
@@ -608,8 +610,10 @@ impl EngineRuntime {
                     }
                 }
                 Ok(SessionIncoming::Ping(payload)) => {
-                    last_activity_ms = now_ms;
                     if transport.send_pong(&payload).is_err() {
+                        events
+                            .borrow_mut()
+                            .push(RuntimeEvent::session_failure("SESSION_PONG_FAILED"));
                         break 'drive SessionClosureReason::Disconnected;
                     }
                 }
@@ -638,10 +642,10 @@ impl EngineRuntime {
                     let wait = until_deadline.min(POLL_INTERVAL.as_millis() as i64);
                     (self.sleep)(Duration::from_millis(wait as u64));
                 }
-                Err(_) => {
-                    events.borrow_mut().push(RuntimeEvent::Message {
-                        line: "SESSION_READ_FAILED".into(),
-                    });
+                Err(error) => {
+                    events
+                        .borrow_mut()
+                        .push(RuntimeEvent::session_failure(&error));
                     break 'drive SessionClosureReason::Disconnected;
                 }
             }
@@ -780,6 +784,7 @@ fn handle_session_message(
     dispatcher: &mut SessionDispatcher,
     transport: &mut Box<dyn SessionTransport>,
     text: &str,
+    queued_trace: Option<super::diagnostics::Trace>,
     now_ms: i64,
     max_lease_ms: i64,
     execution: &mut ExecutionControl<'_>,
@@ -801,9 +806,18 @@ fn handle_session_message(
                     return Ok(Flow::Continue);
                 }
             };
+            let trace = queued_trace.unwrap_or_else(|| super::diagnostics::Trace::new(&envelope));
+            trace.record("dispatch", "received");
             // Legacy short-job completion: translate to an Agent-requested close.
             if envelope.method == "session.complete" {
-                send_response(transport, &envelope.request_id, json!({ "ok": true }))?;
+                let sent = send_response(
+                    transport,
+                    &envelope.request_id,
+                    json!({ "ok": true }),
+                    &trace,
+                );
+                trace.reply(&sent);
+                sent?;
                 events.borrow_mut().push(RuntimeEvent::RpcDisposition {
                     request_id: envelope.request_id.clone(),
                     method: envelope.method.clone(),
@@ -813,14 +827,20 @@ fn handle_session_message(
                 return Ok(Flow::Close(SessionClosureReason::SessionComplete));
             }
             if context.is_cancelled() {
-                send_error(
+                trace.record("queue", "cancelled");
+                let sent = send_error(
                     transport,
                     &envelope.request_id,
                     crate::dispatch::SESSION_CLOSED,
-                )?;
+                );
+                trace.reply(&sent);
+                sent?;
                 return Ok(Flow::Continue);
             }
-            let outcome = execution.dispatch(context, dispatcher, &envelope, transport);
+            let outcome = execution.dispatch(context, dispatcher, &envelope, &trace, transport);
+            if let Some(failure) = outcome.failure {
+                events.borrow_mut().push(failure);
+            }
             let result = match (outcome.result, outcome.closure) {
                 // A committed mutation can succeed while the session drains.
                 (Ok(result), _) => Ok(result),
@@ -832,7 +852,8 @@ fn handle_session_message(
             };
             match result {
                 Ok(result) => {
-                    let sent = send_response(transport, &envelope.request_id, result);
+                    let sent = send_response(transport, &envelope.request_id, result, &trace);
+                    trace.reply(&sent);
                     if outcome.closure.is_none() {
                         sent?;
                     }
@@ -847,7 +868,20 @@ fn handle_session_message(
                     });
                 }
                 Err(code) => {
+                    trace.record(
+                        "disposition",
+                        match code.as_str() {
+                            "PERMISSION_DENIED" => "denied",
+                            "DEADLINE_EXCEEDED" => "deadline_exceeded",
+                            "SESSION_CLOSED" => "session_closed",
+                            "INVALID_PARAMS" => "invalid_params",
+                            "DUPLICATE_REQUEST_ID" => "duplicate",
+                            "CREDENTIAL_UNAVAILABLE" => "credential_unavailable",
+                            _ => "error",
+                        },
+                    );
                     let sent = send_error(transport, &envelope.request_id, &code);
+                    trace.reply(&sent);
                     if outcome.closure.is_none() {
                         sent?;
                     }
@@ -916,10 +950,14 @@ fn send_response(
     transport: &mut Box<dyn SessionTransport>,
     request_id: &str,
     result: Value,
+    trace: &super::diagnostics::Trace,
 ) -> Result<(), String> {
     match serialize_response(request_id, result) {
         Some(text) => transport.send(&text),
-        None => send_error(transport, request_id, "RESPONSE_TOO_LARGE"),
+        None => {
+            trace.record("serialization", "response_too_large");
+            send_error(transport, request_id, "RESPONSE_TOO_LARGE")
+        }
     }
 }
 
@@ -1354,6 +1392,7 @@ mod tests {
                     &mut dispatcher,
                     &mut transport,
                     &error,
+                    None,
                     2_000,
                     300_000,
                     &mut execution
@@ -1374,6 +1413,7 @@ mod tests {
                 &mut dispatcher,
                 &mut transport,
                 &request,
+                None,
                 2_000,
                 300_000,
                 &mut execution
@@ -1444,6 +1484,7 @@ mod tests {
                 &mut dispatcher,
                 &mut transport,
                 &first,
+                None,
                 2_000,
                 300_000,
                 &mut execution
@@ -1452,7 +1493,7 @@ mod tests {
             Flow::Continue
         ));
         assert_eq!(execution.queue.len(), 2);
-        while let Some(text) = execution.queue.pop_front() {
+        while let Some((text, trace)) = execution.queue.pop_front() {
             assert!(matches!(
                 handle_session_message(
                     &events,
@@ -1460,6 +1501,7 @@ mod tests {
                     &mut dispatcher,
                     &mut transport,
                     &text,
+                    trace,
                     2_000,
                     300_000,
                     &mut execution
@@ -1523,6 +1565,7 @@ mod tests {
                     &mut dispatcher,
                     &mut transport,
                     &text.to_string(),
+                    None,
                     0,
                     300_000,
                     &mut execution
@@ -1600,6 +1643,7 @@ mod tests {
             &mut dispatcher,
             &mut transport,
             &request_text("commit", "fs.commit", json!({})),
+            None,
             0,
             300_000,
             &mut execution,
@@ -1660,7 +1704,14 @@ mod tests {
     impl SessionTransport for FakeSession {
         fn recv(&mut self) -> Result<SessionIncoming, String> {
             match self.inbox.try_recv() {
-                Ok(message) => Ok(message),
+                Ok(message) => {
+                    if matches!(message, SessionIncoming::Ping(_)) {
+                        if let Some(clock) = &self.clock {
+                            clock.advance(600);
+                        }
+                    }
+                    Ok(message)
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if let (Some(clock), advance) = (self.clock.as_ref(), self.advance_on_empty_ms)
                     {
@@ -1995,6 +2046,42 @@ mod tests {
             event,
             RuntimeEvent::SessionClosed {
                 reason: SessionClosureReason::LeaseExpired,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn peer_probes_do_not_extend_application_idle_time() {
+        let clock = SharedClock::new(0);
+        let timeouts = TimeoutPolicy {
+            idle_timeout: Duration::from_secs(1),
+            ..TimeoutPolicy::default()
+        };
+        let (factory, _, _) = factory(
+            vec![
+                SessionIncoming::Ping(vec![1]),
+                SessionIncoming::Ping(vec![2]),
+            ],
+            Some(clock.clone()),
+            2000,
+        );
+        let mut engine = runtime(
+            test_config(0, timeouts),
+            Box::new(FakeHeartbeat::new(vec![Ok(lease_at(
+                "/session", 1_000_000,
+            ))])),
+            Box::new(factory),
+            Box::new(clock.clone()),
+        );
+        for _ in 0..5 {
+            engine.step().unwrap();
+        }
+        assert_eq!(clock.now_ms(), 1200);
+        assert!(engine.drain_events().iter().any(|e| matches!(
+            e,
+            RuntimeEvent::SessionClosed {
+                reason: SessionClosureReason::IdleTimeout,
                 ..
             }
         )));

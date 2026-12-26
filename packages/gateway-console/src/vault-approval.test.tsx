@@ -122,3 +122,42 @@ it("clears the previous password when another approval replaces the page", async
     vi.unstubAllGlobals();
   }
 });
+
+it.each(["lookup","decision"])("requires fresh review after reauthentication at %s", async (stage) => {
+  const review = () => Response.json({ scope: { mode: "once", useUntil: Date.now()+55000 },
+    revision: "cd".repeat(32), context: "test", recipient: "11".repeat(32) });
+  const fetcher = vi.fn();
+  if (stage === "decision") fetcher.mockResolvedValueOnce(review());
+  fetcher.mockResolvedValueOnce(Response.json({code:"REAUTH_REQUIRED"},{status:403}))
+    .mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(review());
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal("crypto", webcrypto);
+  try {
+    render(<VaultApproval locator={"ab".repeat(32)} />);
+    if (stage === "decision") {
+      const input = await screen.findByLabelText("Application password");
+      fireEvent.input(input, {target:{value:"private-input"}});
+      fireEvent.click(screen.getByText("Approve one use"));
+      expect(input).toHaveValue("");
+    }
+    const password = await screen.findByLabelText("Password");
+    fireEvent.change(password,{target:{value:"fixture"}});
+    fireEvent.submit(password.closest("form")!);
+    expect(await screen.findByLabelText("Application password")).toHaveValue("");
+    expect(fetcher.mock.calls.at(-1)?.[0]).toContain("vault/lookup");
+    expect(fetcher.mock.calls.filter(([path])=>path.endsWith("/decision"))).toHaveLength(stage==="decision"?1:0);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each(["rejected","lost"])("keeps unavailable reviews distinct from uncertain submissions (%s)", async mode => {
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({scope:{mode:"reuse",useUntil:Date.now()+55000},revision:"ab".repeat(32)}));
+  if (mode==="lost") fetcher.mockRejectedValueOnce(new Error("network"));
+  else fetcher.mockResolvedValueOnce(Response.json({code:"CREDENTIAL_NOT_FOUND"},{status:404}));
+  vi.stubGlobal("fetch",fetcher);
+  try {
+    render(<VaultApproval locator={"ab".repeat(32)} />);
+    fireEvent.click(await screen.findByText("Approve one use"));
+    expect(await screen.findByRole("status")).toHaveTextContent(mode==="lost"?"Decision unconfirmed":"Review unavailable");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally { vi.unstubAllGlobals(); }
+});

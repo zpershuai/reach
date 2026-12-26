@@ -95,6 +95,8 @@ gateway.example.com {
 
 Clients → Client identities & permissions 可创建、轮换和撤销 delegated 身份，编辑 delegated/OAuth 的资源权限，或明确复核存量 legacy 全局授权。凭据只展示一次，操作需要近期重新认证；权限变更回收旧会话和任务。完整步骤、API 字段与数据库回滚见 [客户端权限](client-access_cn.md)。
 
+OAuth 自动授权显示为“所有当前及未来新增设备 · default · 读取、写入、执行”。选择 **编辑权限**，添加需要保留的资源和操作并确认更改。保存会替换自动授权，之后新增的设备不再自动纳入。空列表保存会移除所有工作区权限。取消则保持原策略。需要停用应用时选择 **撤销身份**。
+
 ## 添加与管理设备
 
 Devices → Add device：输入名称与唯一 ID，选择 Linux、macOS、OpenWrt 或 Docker，保存只返回一次的 token，并在设备上使用匹配的安装器、发布包或静态 Engine 二进制运行显示的命令。命令使用配置的 public origin；OpenWrt 需匹配的 Node bundle，macOS 需构建本机 release Engine。新注册立即可路由，首次有效心跳前显示等待；关闭向导保留注册。

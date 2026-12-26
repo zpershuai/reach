@@ -134,6 +134,12 @@ HTTP MCP 与 REST Controller 共用 `REACH_CONTROLLER_TOKEN`，不使用独立 M
 
 MCP 的全部环境变量见 [mcp.md](mcp_cn.md)。
 
+### 可选的 30 分钟桌面联调
+
+在 Gateway 和 Linux Vault 上都设置 `REACH_DESKTOP_TEST_ENGINE=desktop-lab`，将示例值换成测试设备 ID。在该 Engine 设置 `REACH_LEASE_SECS=1800`、`REACH_IDLE_SECS=1800` 和 `REACH_PROCESS_MAX_RUNTIME_MS=1800000`。会话和进程上限对整台测试设备生效。使用 `--features desktop-test-window` 编译桌面消费者，核对并登记新的程序文件指纹，启动监视时传入 `timeoutMs=1800000`。
+
+只有 `desktop/unlock` 的一次性授权会获得延长的使用期限。审批和使用共用原申请的截止时间，且不能超过 Engine 租约。核对审批页显示的期限，查询状态不会延长授权。联调结束后，一起恢复原配置、桌面程序和已登记的指纹。
+
 ## 域名与认证边界
 
 Gateway 通过 HTTPS 域名提供控制接口，Engine 通过同一 origin 建立 HTTPS/WSS 连接；不需要每台 Engine 单独配置域名。

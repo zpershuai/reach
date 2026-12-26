@@ -45,6 +45,10 @@ The Engine accepts exactly one configured Gateway origin: plaintext HTTP on loop
 
 One Agent controls one interactive Engine session through the Gateway. The session is a renewable lease: the Agent  **opens** it, **renews** it before its lease expires, and **closes** it when done. The Engine independently enforces its own bounds (`lease expiry`, `idle` timeout, `rotation`) as a fail-safe.
 
+During an active session each peer independently sends a WebSocket Ping every 15 seconds. The peer answers incoming Ping even while awaiting its own Pong. Only a matching Pong within 10 seconds satisfies that probe. Probe failure starts disconnect cleanup and backoff. The Engine resumes HTTP heartbeat after cleanup. Control frames do not count as tool activity, renew leases, confirm RPCs or extend idle, execution or rotation deadlines.
+
+The Gateway probes immediately on credential reply timeout unless a probe is outstanding. A silent connection normally fails within 25 seconds plus scheduling delay. When closing starts, a separate 10-second limit bounds the wait even if the peer answers Ping. A forced disconnect leaves remote cleanup unconfirmed. A replacement requires a fresh Agent open and a new session.
+
 Terminal 3 — open a session, wait for readiness, drive RPC, renew, and close:
 
 ```bash
@@ -186,6 +190,28 @@ One Gateway can manage multiple registered Engines, each with its own credential
 Remote MCP clients connect to the same Gateway's HTTPS `/mcp` using an explicitly scoped delegated/OAuth credential, or a trusted global Owner token. The endpoint exposes static underscore filesystem and process tools, discovers registered Engines and returns promptly while idle devices connect. HTTP MCP sessions have identity-bound ownership, bounded requests, and DELETE/idle cleanup. Desktop stdio clients remain supported. See [MCP installation](../deploy/mcp.md) and the [Grok Bot plugin](../../grok-bot-plugin/README.md).
 
 
+## Diagnosing one failed operation
+
+Both MCP transports return a five-field diagnostic in tool result metadata. JSON-RPC errors use the same object in `error.data`. A valid status receipt stays in the original content even when it reports failure or uncertainty. An example of `result._meta["reach/diagnostic"]` for a write is
+
+```json
+{"diagnosticId":"0123456789abcdef0123456789abcdef","code":"DEADLINE_EXCEEDED","stage":"reply","execution":"unknown","nextAction":"reread"}
+```
+
+| Observation | Execution | Next step |
+| --- | --- | --- |
+| Expired before dispatch | not_sent | Check budget and session |
+| Validation, grant or duplicate refusal | rejected | Correct the request. A duplicate cannot resolve its predecessor |
+| Active work | pending | Observe the same operation |
+| Confirmed result | succeeded or failed | Use the operation result |
+| Missing valid reply after handoff, including an ambiguous Engine deadline | unknown | Check state before further action |
+
+Start with the reference in the error or `X-Reach-Diagnostic-Id`. Controller failure headers include `X-Reach-Diagnostic-Code`, `X-Reach-Diagnostic-Stage` and `X-Reach-Diagnostic-Execution`. Find the matching Gateway dispatch line, then search the Engine logs for its hopRef. For example the synthetic nonce in `fixtures/rpc-diagnostic.json` yields `ebbf52fef2c0d3a152e684f1a6790fa0`. If stdio loses the HTTP response, follow the local reference on stderr to clientRef, then find the same clientRef in Gateway ingress logs. This unverified hint cannot authorize a request.
+
+Each outgoing Gateway envelope can include a fresh 32-character lowercase hex `diagnosticNonce`. The hopRef is the first 32 lowercase hex digits of SHA-256 over ASCII `reach-hop-v1/` followed by the nonce text. The stdio header `X-Reach-Client-Nonce` uses the same construction with `reach-client-v1/` for clientRef. Keep raw hints, wire IDs and payloads out of service logs. Neither hint affects request identity, signatures or permissions. Ignore malformed hints and omit the envelope hint if needed to fit the existing limit. Older peers can omit all metadata. A missing trace cannot establish non-execution.
+
+For a loopback rehearsal, build the debug Engine with `cargo build --locked --bin engine` and the Gateway with `npm run build --prefix packages/reach-rpc`. Run `node packages/reach-rpc/test-rpc-diagnostics.mjs` to compare pre-send expiry, Engine expiry and a dropped write reply on HTTP and stdio. Pass the path to a previously built checkout as the sole argument to also check mixed versions. The fixture uses temporary workspaces and synthetic content.
+
 ## RPC deadlines and retry behavior
 
 The Gateway stamps each forwarded request with optional RFC3339 `deadlineAt`, bounded by its RPC timeout and any earlier caller deadline. That deadline includes Gateway processing and Engine queue time. The Engine converts the remaining budget to a monotonic deadline and caps it by Runtime and Tool policy; validation never restarts the budget. An expired queued write does not execute. A shorter caller or Tool deadline returns `DEADLINE_EXCEEDED` without discarding unrelated queued work; the Gateway forwarding timeout and Engine hard execution bound still close unresponsive sessions. Pending RPCs and running Tools count as activity, even if an idle timeout is shorter than the execution bound.
@@ -251,6 +277,8 @@ This optional extension uses internal methods on a ready, owned session. The pub
 2. The trusted UI encrypts input for that Consumer or selects a matching protected reference. The Gateway checks current policy, identity and the immutable decision before signing `credential.deposit`. Acknowledgment releases an opaque handle to the requester.
 3. The Gateway signs a distinct `credential.invoke` only for a live owner and matching handle. Both Engine and vault verify the signature, command, scope, session and deadline. The authenticated Consumer must win a single atomic claim before delivery. A fresh transport request ID cannot renew it.
 4. Use `credential.status` for bounded outcomes and `credential.revoke` to invalidate unclaimed authority. Revocation and claim share a serialization point on the device. A lost response can mean an unknown outcome. Neither cancellation nor expiry undoes a completed claim.
+
+If a forwarded deposit reaches the local reply deadline (at most five seconds), the Gateway can send one signed, empty-payload `credential.status` with a fresh RPC ID on the original session. It has at most two additional seconds within the original lease and use window. Public status remains `depositing` until a valid matching grant or failure. A Pong cannot grant authority. Explicit errors and late replies never promote an uncertain result. An inconclusive check withholds the handle and triggers best-effort revocation.
 
 Session loss, key or registration replacement, policy withdrawal and restart invalidate live authorizations. Re-enroll changed keys through the local operator and update console pins independently. A saved record requires its own explicit retention decision and fresh authorization for each use. Revoke it locally to block outstanding references and schedule secure deletion.
 

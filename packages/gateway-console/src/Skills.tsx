@@ -554,6 +554,7 @@ export function ClientSkills({
   const { data: c, save, refresh } = useCatalogue(sensitive, reload);
   const permitted = (engineId: string) =>
     client.legacyGlobal ||
+    client.allEnginesDefault ||
     client.permissions.some(
       (p) => p.engineId === engineId && (p.read || p.write || p.execute),
     );

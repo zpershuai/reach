@@ -1,10 +1,12 @@
-import { CredentialCoordinator } from "./credential-coordinator.js";
+import { CredentialCoordinator, DESKTOP_TEST_MS } from "./credential-coordinator.js";
 import { CredentialPolicy } from "./console-api/credential-policy.js";
-import { negotiateCredentials } from "./credential-contract.js";
-import { InvalidJsonError, PayloadTooLargeError, readJsonBody, sendJson } from "./console-api/http.js";
+import { CredentialFailure, negotiateCredentials } from "./credential-contract.js";
+import { Attempt, currentAttempt, httpFailure, reference } from "./mcp/rpc-diagnostics.js";
+import { InvalidJsonError, PayloadTooLargeError, readJsonBody, sendJson as respond } from "./console-api/http.js";
 export * from "./gateway-policy.js";
 import { GatewayUpdater, updateAdmissionPaused, type UpdateConfig } from "./gateway-update.js";
 import { DEFAULT_HEARTBEAT_INTERVAL_SECONDS, SESSION_WANTED_HEARTBEAT_INTERVAL_SECONDS, SESSION_TOKEN_TTL_MS, MAX_HTTP_BODY_BYTES, MAX_WEBSOCKET_TEXT_BYTES, SESSION_LEASE_MS, SESSION_IDLE_MS, SESSION_RPC_TIMEOUT_MS, SESSION_CONNECTING_MS, SESSION_ENDPOINT_PATH } from "./gateway-policy.js";
+import { SessionLiveness, type LivenessOptions } from "./session-liveness.js";
 import { EngineSessionState } from "./gateway-state.js";
 import { SessionRpcForwarder } from "./gateway-forwarder.js";
 import { processGrantSchema } from "./process.js";
@@ -87,6 +89,8 @@ const grantRequestSchema = z.object({
 const sessionControlSchema = z.object({ sessionId: z.string().min(1).optional() });
 
 export interface GatewayOptions {
+  /** Opt in one test device. No changes to other Engines or credential consumers. */
+  desktopTestEngine?: string;
   credentialSigningKey?: import("node:crypto").KeyObject;
   console?: ConsoleConfig;
   events?: GatewayEvents;
@@ -94,6 +98,7 @@ export interface GatewayOptions {
   logger?: (message: string) => void;
   mcp?: McpHttpOptions;
   now?: () => number;
+  liveness?: LivenessOptions;
   sessionDurationMs?: number;
   sessionIdleMs?: number;
   sessionRpcTimeoutMs?: number;
@@ -147,6 +152,10 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   }
   const registry = new EngineRegistry((registration, verifyEngineToken) => createEngineGateway({
     ...options,
+    ...(options.desktopTestEngine === registration.id ? {
+      sessionDurationMs: options.sessionDurationMs ?? DESKTOP_TEST_MS,
+      sessionIdleMs: options.sessionIdleMs ?? DESKTOP_TEST_MS,
+    } : {}),
     events,
     authentication: authentication ? { controllerToken: authentication.controllerToken, engineId: registration.id } : undefined,
   }, verifyEngineToken,
@@ -174,15 +183,14 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   const access = store ? new ClientAccess(store, options.now, options.logger) : undefined;
   const credentialPolicy = options.credentialSigningKey && store && access ? new CredentialPolicy(store, access, options.now) : undefined;
   const gateway = Object.assign(createServer(), { registry, events, audit });
-  const oauth = store && options.console && auth ? new OAuthServer(store, options.console, auth, options.now, access,
-    () => [...registry.apis].map(([engineId, api]) => ({ engineId, workspaces: api.status().workspaces }))) : undefined;
+  const oauth = store && options.console && auth ? new OAuthServer(store, options.console, auth, options.now, access) : undefined;
   const isLoopback = (): boolean => {
     const address = gateway.address();
     return typeof address === "object" && address !== null && ["127.0.0.1", "::1"].includes(address.address);
   };
-  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events) : undefined;
+  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events,options.desktopTestEngine) : undefined;
   const authorization = new ClientAuthorization(access, authentication?.controllerToken, token => (oauth ?? options.mcp?.oauth)?.verify(token), events, options.logger, vault);
-  const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, { ...options.mcp, events, oauth: oauth ?? options.mcp?.oauth, authorization }, isLoopback);
+  const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, { ...options.mcp, desktopIdleMs: DESKTOP_TEST_MS, pendingDesktop: principal => vault?.pendingDesktop(principal) ?? false, events, oauth: oauth ?? options.mcp?.oauth, authorization }, isLoopback);
   const unsubscribeAccess = access?.subscribe(change => {
     vault?.invalidate();
     authorization.invalidate(change.principalId, registry.apis);
@@ -203,6 +211,13 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
     }
     return gateways.get(selected ?? defaultId)?.server;
   };
+  function ingress(request: IncomingMessage, response: ServerResponse, run: () => Promise<void>) {
+    const a = new Attempt(options.logger);
+    a.clientRef = reference(request.headers["x-reach-client-nonce"], "client");
+    response.setHeader("X-Reach-Diagnostic-Id", a.id);
+    a.log("ingress");
+    void a.run(run);
+  }
   gateway.on("request", (request: IncomingMessage, response: ServerResponse) => {
     const receivedAt = (options.now ?? Date.now)();
     const rawPath = (request.url ?? "").split("?")[0];
@@ -237,7 +252,7 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
       return;
     }
     if (url.pathname === "/mcp") {
-      void mcp.handle(request, response);
+      ingress(request, response, () => mcp.handle(request, response));
       return;
     }
     if (request.method === "GET" && url.pathname === "/healthz") {
@@ -245,7 +260,7 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
       return;
     }
     if (["/session/credential", "/session-wanted", "/session/open", "/session/status", "/session/renew", "/session/close", "/session/rpc", "/grants"].includes(url.pathname)) {
-      void routeAuthorizedControl(request, response, url, authorization, registry.apis, defaultId, isLoopback(), receivedAt);
+      ingress(request, response, () => routeAuthorizedControl(request, response, url, authorization, registry.apis, defaultId, isLoopback(), receivedAt));
       return;
     }
     const target = selectGateway(request, url);
@@ -274,6 +289,8 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   gateway.close = (callback) => {
     // Notification streams must end before Node can finish closing the listener.
     mcp.shutdown();
+    // Upgraded connections can otherwise hold the HTTP close event open.
+    for (const target of gateways.values()) target.retire();
     return closeGateway(callback);
   };
   gateway.on("close", () => {
@@ -297,6 +314,25 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   return gateway;
 }
 
+function sendJson(response: ServerResponse, status: number, payload: unknown) {
+  const a = currentAttempt();
+  if (a) {
+    const error = (payload as {error?: {code?: string} | string} | null)?.error;
+    if (status >= 400 || error) {
+      const code = typeof error === "object" ? error?.code : error;
+      httpFailure(a, status, code);
+    }
+    const d = a.evidence;
+    if (d && d.execution !== "succeeded") {
+      response.setHeader("X-Reach-Diagnostic-Code", d.code);
+      response.setHeader("X-Reach-Diagnostic-Stage", d.stage);
+      response.setHeader("X-Reach-Diagnostic-Execution", d.execution);
+    }
+    a.log("response");
+  }
+  respond(response,status,payload);
+}
+
 async function routeAuthorizedControl(request: IncomingMessage, response: ServerResponse, url: URL, authorization: ClientAuthorization, engines: ReadonlyMap<string, EngineApi>, defaultId: string, loopback: boolean, receivedAt: number): Promise<void> {
   try {
     const principal = authorization.authenticate(request.headers.authorization, loopback);
@@ -314,6 +350,11 @@ async function handleAuthorizedControl(request: IncomingMessage, response: Serve
   try {
     if (path === "/session/status" && ["GET", "POST"].includes(request.method ?? "")) { sendJson(response, 200, api.status()); return; }
     if (request.method !== "POST") { sendJson(response, 404, { error: "not found" }); return; }
+    const attempt = currentAttempt();
+    if (attempt && ["/session/close","/session/open","/session/renew"].includes(path)) {
+      attempt.method = path.slice(1).replace("/",".");
+      attempt.control(api.status().status);
+    }
     const caller = controllerCaller(request.headers["x-reach-client"]);
     let result: EngineResult;
     if (path === "/session/credential") {
@@ -387,7 +428,9 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
   if (!Number.isInteger(heartbeatIntervalSeconds) || heartbeatIntervalSeconds <= 0) {
     throw new ConfigurationError("heartbeat interval must be a positive integer");
   }
-  const logger = options.logger ?? console.log;
+  const logger = (line: string) => {
+    try { (options.logger ?? console.log)(line); } catch { /* Preserve session behavior. */ }
+  };
   const now = options.now ?? Date.now;
   const grants = new GrantStore(now);
   const sessionLeaseMs = options.sessionDurationMs ?? SESSION_LEASE_MS;
@@ -396,6 +439,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
   const sessionConnectingMs = options.sessionConnectingMs ?? SESSION_CONNECTING_MS;
   const engineId = authentication?.engineId ?? "local-engine";
   const state = new EngineSessionState(now, logger, sessionLeaseMs, sessionEndpoint, status => {
+    currentAttempt()?.control(status.status);
     options.events?.emit("session.state", { engineId, sessionId: status.sessionId, status: status.status, ownerLabel: state.ownerLabel, caller: state.ownerCaller, workspaces: status.workspaces, processWorkspaces: status.processWorkspaces });
   });
   const openSession = (sessionId?: string, caller?: CallerContext): EngineResult => {
@@ -515,14 +559,23 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
     logger("Reach session connected");
     forwarder.seenRequestIds.clear();
 
+    session.monitor = new SessionLiveness(webSocket, options.liveness, code => {
+      if (state.liveSession !== session) return;
+      state.lastClosureReason ??= CLOSURE_DISCONNECTED;
+      logger(code);
+      options.events?.emit("session.state", { engineId, sessionId: session.sessionId, status: "closing", code, outcome: "error" });
+      webSocket.terminate();
+      release(1006);
+    });
     const leakTimer = () => {
       if (state.leaseTimer) clearTimeout(state.leaseTimer);
-      state.leaseTimer = setTimeout(state.sessionLimitReached, Math.max(0, session.leaseExpiresAt - now()));
+      state.leaseTimer = setTimeout(() => { if (state.liveSession === session) state.sessionLimitReached(); }, Math.max(0, session.leaseExpiresAt - now()));
     };
     leakTimer();
     state.resetIdleTimer = () => {
       if (state.idleTimer) clearTimeout(state.idleTimer);
       state.idleTimer = setTimeout(() => {
+        if (state.liveSession !== session || session.closed) return;
         if (forwarder.pendingRpcs.size > 0) state.resetIdleTimer?.();
         else state.sessionLimitReached();
       }, sessionIdleMs);
@@ -540,6 +593,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
     });
 
     webSocket.on("message", (data, isBinary) => {
+      if (state.liveSession !== session) return;
       state.resetIdleTimer?.();
       const text = Buffer.isBuffer(data)
         ? data
@@ -547,7 +601,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
           ? Buffer.from(data)
           : Buffer.concat(data);
       if (isBinary || text.length > MAX_WEBSOCKET_TEXT_BYTES) {
-        webSocket.close(1009, "message too large");
+        state.closeLiveSession(1009, "message too large");
         return;
       }
 
@@ -574,6 +628,16 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
 
       const parsed = engineMessageSchema.safeParse(value);
       if (!parsed.success || (parsed.data.type === "response" && !Object.hasOwn(parsed.data, "result"))) {
+        if ((declared?.type === "response" || declared?.type === "error") && typeof declared.requestId === "string") {
+          const pending = forwarder.pendingRpcs.get(declared.requestId);
+          if (pending?.credential && pending.socket === webSocket) {
+            forwarder.noteTimedOutRequest(declared.requestId);
+            clearTimeout(pending.timer);
+            forwarder.pendingRpcs.delete(declared.requestId);
+            pending.reject(new CredentialFailure("VAULT_INVALID_RECEIPT"));
+            return;
+          }
+        }
         // Error frames are terminal, including malformed/legacy ones. Replying
         // to them can create a feedback loop with the peer's error handler.
         if (typeof value === "object" && value !== null && "type" in value && value.type === "error") return;
@@ -585,7 +649,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       if (message.type === "response" || message.type === "error") {
         const requestId = message.requestId;
         const pending = forwarder.pendingRpcs.get(requestId);
-        if (!pending) return;
+        if (!pending || pending.socket !== webSocket) return;
         clearTimeout(pending.timer);
         forwarder.pendingRpcs.delete(requestId);
         if (message.type === "error" && (message.error?.code === "DEADLINE_EXCEEDED" || message.error?.code === "SESSION_CLOSED")) {
@@ -599,6 +663,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       if (message.type === "request") return;
 
       if (message.type === MESSAGE_READY) {
+        if (session.closed) return;
         try {
           const ready = parseSessionReady(message);
           if (ready.sessionId !== session.sessionId || ready.engineId !== (authentication?.engineId ?? session.engineId ?? ready.engineId)) {
@@ -624,6 +689,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
           session.engineId = ready.engineId;
           session.workspaceGenerations = ready.workspaceGenerations;
           session.ready = true;
+          session.monitor?.ready();
           session.methods = negotiateCredentials(ready.methods, !!options.credentialSigningKey && !!options.console?.publicOrigin.startsWith("https://"));
           session.workspaces = ready.workspaces;
           session.processWorkspaces = ready.processWorkspaces;
@@ -678,7 +744,10 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       webSocket.send(JSON.stringify({ type: "error", error: { code: "INVALID_PARAMS" } }));
     });
 
-    webSocket.on("close", (code: number) => {
+    webSocket.on("close", release);
+    function release(code: number) {
+      if (!session || state.liveSession !== session) return;
+      session.monitor?.stop();
       if (state.leaseTimer) clearTimeout(state.leaseTimer);
       if (state.idleTimer) clearTimeout(state.idleTimer);
       if (state.connectingTimer) {
@@ -707,7 +776,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       forwarder.seenRequestIds.clear();
       forwarder.clearPendingRpcs("session closed");
       logger("Reach session closed");
-    });
+    }
   });
 
   gateway.on("close", () => {
@@ -715,6 +784,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
     if (state.idleTimer) clearTimeout(state.idleTimer);
     if (state.connectingTimer) clearTimeout(state.connectingTimer);
     forwarder.clearPendingRpcs("gateway closed");
+    state.liveSession?.monitor?.stop();
     state.liveSession?.socket.terminate();
   });
   const binding = (sessionId: string): boolean => sessionId === (state.liveSession?.sessionId ?? state.pendingSession?.sessionId ?? state.wantedSessionId);
@@ -740,21 +810,25 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       try { return { statusCode: 200, payload: grants.issueProcess({ ...scope, sessionId }, authority) }; }
       catch { return { statusCode: 400, payload: { error: "invalid process grant payload" } }; }
     },
-    forwardCredential: async (sessionId,method,params) => {
+    forwardCredential: async (sessionId, method, params, deadline = Infinity) => {
       const session = state.liveSession;
       if (!session?.ready || session.closed || session.sessionId !== sessionId || !session.methods?.includes(method))
-        throw new Error("CREDENTIAL_UNAVAILABLE");
+        throw new CredentialFailure("VAULT_NOT_SENT");
+      const cutoff = Math.min(session.leaseExpiresAt, deadline, now() + Math.min(5000, sessionRpcTimeoutMs));
+      if (!(cutoff > now())) throw new CredentialFailure("VAULT_NOT_SENT");
       const reply = await forwarder.forwardToEngine(
         {
           sessionId,
           method,
           params,
           requestId: randomUUID(),
-          deadlineAt: isoDate(Math.min(session.leaseExpiresAt, now() + Math.min(5000, sessionRpcTimeoutMs))),
+          deadlineAt: isoDate(cutoff),
         },
         false,
-      );
-      if (reply.type !== "response") throw new Error("CREDENTIAL_UNAVAILABLE");
+      ).catch(error => {
+        throw error instanceof CredentialFailure ? error : new CredentialFailure("VAULT_NOT_SENT");
+      });
+      if (reply.type !== "response") throw new CredentialFailure("VAULT_DEVICE_REJECTED");
       return reply.result;
     },
     rpc: (body, caller, authority, receivedAt) => forwarder.executeRpc(body, receivedAt ?? now(), caller, authority),
@@ -768,6 +842,8 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
     if (state.connectingTimer) clearTimeout(state.connectingTimer);
     forwarder.clearPendingRpcs("engine removed");
     state.closeLiveSession(1000, CLOSURE_AGENT_REQUESTED);
+    state.liveSession?.monitor?.stop();
+    state.liveSession?.socket.terminate();
   };
   return { server: gateway, api, retire };
 }

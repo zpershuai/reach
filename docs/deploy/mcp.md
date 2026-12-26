@@ -60,7 +60,7 @@ ChatGPT custom connectors (Developer mode / Apps) accept no static Authorization
 This is a browser authorization-code flow, not RFC 8628 device-code flow.
 
 1. Create a ChatGPT connector with `https://reach.example.com/mcp`, **OAuth**, and blank client ID/secret for dynamic registration.
-2. On Gateway approval, verify application/callback domain, explicitly select Engine/workspace/read/write/execute (all off by default), then submit an administrator username and password (plus a fresh TOTP or recovery code if that account has an authenticator) and **Approve**. Read-only `user` accounts cannot approve. No selection grants no authority. **Deny** returns `access_denied`. TOTP works once; after console login wait for the next code.
+2. Verify the app and callback host on the Gateway page. Approval grants read, write and execute on the workspace named `default` across all current and future registered devices without individual selection. Execution requires local permission and runs with the Engine account's privileges. Reapproval replaces previous permissions and clears skill and credential assignments. Enter the password for the sole enabled admin, or a username and password when multiple admins are enabled. Enrolled admins also supply a fresh TOTP or unused recovery code. Viewers cannot approve. Choose **Approve** or **Deny**. Denial returns `access_denied`. Each code works once.
 3. ChatGPT refreshes automatically. **Clients → Authorized apps → Revoke** immediately deletes that app's tokens and requires recent password confirmation.
 
 Approval shares login failure limits/audit. Actions are `oauth.authorize:<name>` and `oauth.revoke:<id>`. Tokens are SHA-256 digests in `reach.db`. Anonymous registration allows 20/client address/hour; unapproved entries expire after one idle hour, with a maximum 256. A full table rejects new entries without evicting approvals in progress. Pending approval is Gateway-signed and carried by the form, uses no server capacity and expires after ten minutes. MCP sessions bind their creation identity (Owner/delegated/OAuth application); other credentials receive 404, while the same app's refreshed token continues. Set `REACH_MCP_ALLOWED_ORIGINS` if the host sends Origin. Proxy `/.well-known/oauth-*` and `/oauth/*` to Gateway; repository Caddy already forwards the whole site.
@@ -131,7 +131,7 @@ mkdir -p "$HOME/.local/share/reach/mcp/dist" "$HOME/.config/reach"
 chmod 700 "$HOME/.local/share/reach" "$HOME/.config/reach"
 install -m 644 packages/grok-bot-mcp-connector/package.json \
   "$HOME/.local/share/reach/mcp/package.json"
-for module in main config gateway server tools protocol invoker result version; do
+for module in main config gateway server tools protocol invoker rpc-diagnostics result version; do
   install -m 644 "packages/grok-bot-mcp-connector/dist/$module.js" \
     "$HOME/.local/share/reach/mcp/dist/$module.js"
 done
@@ -244,6 +244,8 @@ Launch the Gateway-bundled stdio server with `node packages/reach-rpc/dist/mcp/s
 
 Only explicitly assigned principals see these tools. Use HTTP names below. With bundled stdio select the device first, use dotted names such as `credential.request`, and omit deviceId in dynamic mode. Use the same session throughout.
 
+Complete any reauthentication prompt, review the refreshed details and approve explicitly. A review that is unavailable or expired must be checked against the original request. While status is `depositing`, the Gateway can check a missing acknowledgment once on the same session, within two additional seconds. Polling does not send another deposit. If the decision is unconfirmed, check status and never resubmit it automatically.
+
 1. Call `credential_request({deviceId:"engine-a",consumerId:"synthetic",operation:"login",target:"https://login.example.test/"})`. Wait for a compatible ready device if still connecting. The response contains authorizationId, state, expiresAt and approvalUrl. Hand the HTTPS URL privately to the designated approver. Verify the console origin independently. Never request a password in chat or put one into a tool argument.
 2. Call `credential_status({deviceId:"engine-a",authorizationId})`. Only a granted response contains a handle. Keep the link, ID and handle out of logs.
 3. Call `credential_invoke({deviceId:"engine-a",authorizationId,handle})` once. Poll status for a receipt. A claim does not confirm login. Check outcome and retention separately.
@@ -257,4 +259,16 @@ In the console client settings, assign the principal, device, registered adapter
 
 Rehearse on a disposable Linux host with `bash scripts/test-credential-linux.sh`. The fixture uses local loopback inside an offline container, separate service identities and synthetic values. It checks denial, one-use approval, replay refusal, and a receipt with retention set to none. Use verified HTTPS outside this fixture.
 
+The default fixture first reads a control file. Its WebSocket relay delays or drops the deposit acknowledgment, then separately interrupts one or both directions and drops a close request. A responsive device must confirm the original grant once. A partition must leave the decision unconfirmed, release both peers and permit a new session and control read. The relay runs only in the disposable test container.
+
+For attended acceptance on an authorized test setup, schedule ten non-overlapping one-minute slots with the designated approver. Wait through wanted, pending and connecting until ready within the slot. In each fresh session read a non-sensitive control file, request one synthetic use, have the approver verify identity and approve, check granted, invoke once, verify consumed success with no retention and close. Record elapsed times and count missed, blocked or incomplete slots separately in private storage. Require ten complete passes. Automated approvals do not count toward this check.
+
 When the isolated store is available, the approver may explicitly save for one hour or approve one use of a matching saved credential. Each use still requires a new request and approval. Saving happens before login. Failed storage prevents login. To revoke saved records follow [local removal](../reference/protocol.md#private-retention-on-linux). Cancelling a request alone leaves saved records intact.
+
+### Credential observations
+
+A successful status call reports what is known. Only a consumed receipt with outcome `success` confirms successful use. For `unknown` inspect `result._meta["reach/diagnostic"]` and check the original authorization on the same owned session. If no authorization ID arrived, use the diagnostic reference for operator review. Never resubmit a decision or invocation on timeout.
+
+### Recovering from an RPC failure
+
+Read `code`, `stage`, `execution`, `nextAction` and `diagnosticId` in `result._meta["reach/diagnostic"]` or JSON-RPC `error.data`. A write with `DEADLINE_EXCEEDED / reply / unknown / reread` may have committed. Read it again and check the revision. After an uncertain launch check process status by the original launchId on the owned session. Retry only after confirmed absence with identical parameters and the same launchId. If close times out, check session state. Local disconnection does not prove remote cleanup. Never replay a partially completed batch. Give the reference to an authorized operator when the original session is unavailable.

@@ -138,7 +138,8 @@ test("policy reads are cached and every write, including cascades, invalidates t
     assert.notEqual(f.access.get(client.id).revokedAt, null);
     // A row removed by a foreign-key cascade must not linger in the cache once invalidated.
     f.store.db.prepare("INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,secret_digest,created_at) VALUES ('app','App','[]','none',NULL,1)").run();
-    f.access.approveOAuth("app", "App", [read]);
+    f.access.approveOAuth("app", "App");
+    f.access.setPolicy("oauth:app", [read]);
     assert.equal(f.access.get("oauth:app").permissions.length, 1);
     f.store.db.prepare("DELETE FROM oauth_clients WHERE id='app'").run();
     f.access.invalidate();
@@ -168,7 +169,7 @@ test("identity list exposes approval and retained last usage without stale autho
     insert.run(2000, "rpc.denied", delegated.id);
     assert.equal(f.access.list()[0].lastUsedAt, 2000);
     f.store.db.prepare("INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at,approved_at,last_used_at) VALUES ('fixture-app','ChatGPT','[]','none',500,1200,2500)").run();
-    f.access.approveOAuth("fixture-app", "ChatGPT", readOnly);
+    f.access.approveOAuth("fixture-app", "ChatGPT");
     const oauth = () => f.access.list().find(client => client.kind === "oauth")!;
     assert.equal(oauth().approvedAt, 1200);
     assert.equal(oauth().lastUsedAt, 2500);
@@ -217,9 +218,13 @@ test("skill assignments pin the identity, engine, source and revision through cr
     f.store.db
       .prepare("INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at) VALUES('app','App','[]','none',1)")
       .run();
-    f.access.approveOAuth("app", "same", readOnly);
+    f.access.approveOAuth("app", "same");
     assign("oauth:app", "engine-a", 1);
-    f.access.approveOAuth("app", "same", readOnly);
+    f.access.approveOAuth("app", "same");
+    assert(!f.access.hasSkill("oauth:app"));
+    assign("oauth:app", "engine-b", f.access.get("oauth:app").policyRevision);
+    assert(f.access.hasSkill("oauth:app", "engine-b", key));
+    f.access.setPolicy("oauth:app", readOnly);
     assert(!f.access.hasSkill("oauth:app"));
   } finally {
     f.close();
@@ -243,4 +248,56 @@ test("a credential crossing its deadline during cleanup still notifies its owner
     assert.deepEqual(changes, [{ principalId: issued.client.id, reason: "expiry" }]);
     assert.throws(() => access.requireDelegated(`Bearer ${issued.token}`), isUnauthorized);
   } finally { access.close(); store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("schema 9 upgrade preserves scoped, empty and legacy policies without enabling automatic access", () => {
+  const f = fixture();
+  try {
+    const empty = f.access.create("Empty", 10000).client;
+    f.store.db.exec(`ALTER TABLE client_principals DROP COLUMN all_engines_default;
+      PRAGMA user_version=9;
+      INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at,approved_at)
+        VALUES ('app','App','[]','none',1,2), ('legacy','Legacy','[]','none',1,2);
+      INSERT INTO client_principals(id,kind,oauth_client_id,display_name,created_at,legacy_global,review_required)
+        VALUES ('oauth:app','oauth','app','App',1,0,0), ('oauth:legacy','oauth','legacy','Legacy',1,1,1);
+      INSERT INTO client_permissions VALUES ('oauth:app','engine-a','docs',1,0,0);`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      f.reopen();
+      assert.deepEqual(f.access.get(empty.id), empty);
+      assert.deepEqual(f.access.get("oauth:app").permissions, readOnly);
+      assert.equal(f.access.get("oauth:legacy").reviewRequired, true);
+      assert.equal(f.access.get("oauth:legacy").legacyGlobal, true);
+      assert.ok(f.access.list().every(client => client.allEnginesDefault === false));
+      for (const id of [empty.id, "oauth:legacy"]) {
+        assert.throws(() => f.store.db.prepare("UPDATE client_principals SET all_engines_default=1 WHERE id=?").run(id), /CHECK/);
+      }
+    }
+  } finally { f.close(); }
+});
+
+test("only OAuth approval installs the automatic rule and an individual policy replaces it", () => {
+  const f = fixture();
+  try {
+    f.store.db.exec("INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at) VALUES ('app','App','[]','none',1)");
+    const app = f.access.approveOAuth("app", "App");
+    assert.equal(app.legacyGlobal, false);
+    assert.equal(app.allEnginesDefault, true);
+    assert.deepEqual(app.permissions, []);
+    f.reopen();
+    assert.deepEqual(f.access.get(app.id), app);
+    const limited = f.access.setPolicy(app.id, readOnly);
+    assert.equal(limited.allEnginesDefault, false);
+    assert.equal(limited.policyRevision, app.policyRevision + 1);
+    assert.throws(() => f.access.setPolicy(app.id, "allEnginesDefault"));
+    assert.throws(() => f.access.setPolicy(app.id, [{ ...readOnly[0], allEnginesDefault: true }]));
+    assert.equal(f.access.get(app.id), limited);
+    const restored = f.access.approveOAuth("app", "App");
+    assert.equal(restored.policyRevision, limited.policyRevision + 1);
+    assert.equal(restored.allEnginesDefault, true);
+    assert.deepEqual(restored.permissions, []);
+    f.access.setPolicy(app.id, []);
+    f.reopen();
+    assert.equal(f.access.get(app.id).allEnginesDefault, false);
+    assert.deepEqual(f.access.get(app.id).permissions, []);
+  } finally { f.close(); }
 });

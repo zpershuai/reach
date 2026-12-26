@@ -99,6 +99,7 @@ impl Tool for VaultTool {
             .ok_or_else(ToolError::permission_denied)?;
         let method = self.descriptor.method;
         let id = command.scope.authorization_id.clone();
+        let mut phase = "unavailable";
         let exchange = || -> io::Result<LocalReply> {
             let deadline = ctx
                 .deadline
@@ -134,7 +135,9 @@ impl Tool for VaultTool {
                     command,
                 },
             };
+            phase = "send_failed";
             let response = send(socket, &msg).and_then(|_| {
+                phase = "reply_lost";
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 check(!remaining.is_zero())?;
                 recv_frame(socket, Some(remaining), remaining)
@@ -145,12 +148,70 @@ impl Tool for VaultTool {
             }
             response
         };
-        match exchange() {
-            Ok(LocalReply::Accepted(value)) if valid_result(method, &id, &value) => Ok(value),
-            Ok(LocalReply::Denied) => Err(ToolError::permission_denied()),
-            _ => Err(ToolError::new("CREDENTIAL_UNAVAILABLE")),
+        let reply = exchange();
+        let (result, reason) = classify_reply(reply, method, &id, phase);
+        if let Some(trace) = ctx.trace {
+            trace.record("vault", reason);
+        }
+        result
+    }
+}
+
+fn classify_reply(
+    reply: io::Result<LocalReply>,
+    method: &str,
+    id: &str,
+    phase: &'static str,
+) -> (Result<Value, ToolError>, &'static str) {
+    match reply {
+        Ok(LocalReply::Accepted(value)) if valid_result(method, id, &value) => {
+            let reason = match value["outcome"].as_str() {
+                Some("unknown") => "outcome_unknown",
+                Some("failure") => "outcome_failed",
+                Some("success") => "outcome_succeeded",
+                _ => "accepted",
+            };
+            (Ok(value), reason)
+        }
+        Ok(LocalReply::Denied) => (Err(ToolError::permission_denied()), "denied"),
+        Ok(_) => (
+            Err(ToolError::new("CREDENTIAL_UNAVAILABLE")),
+            "invalid_receipt",
+        ),
+        Err(error) => {
+            let invalid = phase == "reply_lost"
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+                );
+            (
+                Err(ToolError::new("CREDENTIAL_UNAVAILABLE")),
+                if invalid { "invalid_receipt" } else { phase },
+            )
         }
     }
+}
+
+#[test]
+fn local_dispositions_preserve_unknown_use() {
+    let id = "a".repeat(64);
+    let classify = |reply| classify_reply(reply, "credential.status", &id, "unavailable").1;
+    assert_eq!(
+        classify(Err(io::ErrorKind::ConnectionRefused.into())),
+        "unavailable"
+    );
+    assert_eq!(
+        classify(Ok(LocalReply::Accepted(
+            serde_json::json!({"private":"sentinel"})
+        ))),
+        "invalid_receipt"
+    );
+    assert_eq!(
+        classify(Ok(LocalReply::Accepted(
+            serde_json::json!({"authorizationId":id,"state":"consumed","outcome":"unknown","retention":"none"})
+        ))),
+        "outcome_unknown"
+    );
 }
 
 #[test]

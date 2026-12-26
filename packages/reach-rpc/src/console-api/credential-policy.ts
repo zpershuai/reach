@@ -1,3 +1,4 @@
+import { coversEngine } from "../client-policy.js";
 import { createPrivateKey } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { z } from "zod";
@@ -57,7 +58,7 @@ export class CredentialPolicy {
       return (
         c.revokedAt === null &&
         (c.expiresAt === null || c.expiresAt > this.now()) &&
-        (c.legacyGlobal || c.permissions.some((p) => p.engineId === engineId && (p.read || p.write || p.execute)))
+        (c.legacyGlobal || coversEngine(c, engineId))
       );
     } catch {
       return false;

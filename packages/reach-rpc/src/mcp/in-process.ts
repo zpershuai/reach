@@ -1,3 +1,4 @@
+import { currentAttempt } from "./rpc-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { GatewayHttpError, SessionReplacedError, type GatewayClient, type ReadySession, type SessionStatus } from "./gateway.js";
@@ -18,7 +19,7 @@ export interface EngineStatus extends Omit<SessionStatus, "engineVersion"> {
 
 export interface EngineApi {
   credentials?: import("../credential-coordinator.js").CredentialAccess;
-  forwardCredential?(sessionId:string,method:import("../credential-contract.js").CredentialMethod,params:unknown):Promise<unknown>;
+  forwardCredential?(sessionId:string,method:import("../credential-contract.js").CredentialMethod,params:unknown,deadline?:number):Promise<unknown>;
   /** Check cached HTTP skill tools before opening a session on a sleeping device. */
   authorizeSkill?(method: string, params: Record<string, unknown>, caller: CallerContext): boolean;
   status(): EngineStatus;
@@ -85,9 +86,15 @@ export class InProcessGatewayClient implements GatewayClient {
   }
 
   public async rpc(method: string, params: Record<string, unknown>, permission?: { grantId: string; kind?: "execute" | "control" }): Promise<Record<string, unknown>> {
+    const attempt = currentAttempt();
+    const deadlineAt = attempt?.deadlineAt ?? this.deadlineAt;
+    if (attempt?.expired || Date.now() >= deadlineAt) {
+      attempt?.record("DEADLINE_EXCEEDED","dispatch","not_sent");
+      return {type:"error",error:{code:"DEADLINE_EXCEEDED"}};
+    }
     return unwrap("/session/rpc", await this.api.rpc({
       sessionId: this.boundId(), requestId: randomUUID(), method, params,
-      deadlineAt: new Date(this.deadlineAt).toISOString(),
+      deadlineAt: new Date(deadlineAt).toISOString(),
       ...(permission ? { permission } : {}),
     }, this.caller));
   }
@@ -105,6 +112,7 @@ export class InProcessGatewayClient implements GatewayClient {
 
   public async close(): Promise<void> {
     if (!this.sessionId) return;
+    const deadlineAt = currentAttempt()?.deadlineAt ?? this.deadlineAt;
     let status = await this.status();
     if (status.status !== "none") {
       this.checkBinding(status);
@@ -112,8 +120,11 @@ export class InProcessGatewayClient implements GatewayClient {
     }
     while ((status = await this.status()).status !== "none") {
       this.checkBinding(status);
-      if (Date.now() >= this.deadlineAt) throw new Error("DEADLINE_EXCEEDED: Engine is still closing.");
-      await delay(Math.min(10, Math.max(1, this.deadlineAt - Date.now())));
+      if (Date.now() >= deadlineAt) {
+        currentAttempt()?.record("DEADLINE_EXCEEDED","session","unknown");
+        throw new Error("DEADLINE_EXCEEDED: Engine is still closing.");
+      }
+      await delay(Math.min(10, Math.max(1, deadlineAt - Date.now())));
     }
     this.sessionId = undefined;
   }

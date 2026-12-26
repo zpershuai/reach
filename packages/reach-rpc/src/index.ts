@@ -26,6 +26,7 @@ export const requestEnvelopeSchema = z.object({
   requestId: nonEmptyString,
   method: nonEmptyString,
   params: z.record(z.unknown()),
+  diagnosticNonce: z.string().regex(/^[0-9a-f]{32}$/).optional().catch(undefined),
   deadlineAt: z.string().datetime({ offset: true }).optional(),
   permission: permissionSchema.optional(),
 });
@@ -100,6 +101,7 @@ export const fsReadRequestSchema = z
     requestId: nonEmptyString,
     method: z.literal("fs.read"),
     params: fsReadParamsSchema,
+    diagnosticNonce: requestEnvelopeSchema.shape.diagnosticNonce,
     deadlineAt: rfc3339Timestamp.optional(),
     permission: permissionSchema.optional(),
   });

@@ -62,7 +62,7 @@ ChatGPT 自定义连接器（Developer mode / Apps）不能填写静态 `Authori
 接入步骤：
 
 1. 在 ChatGPT 中新建连接器，MCP 服务器 URL 填 `https://reach.example.com/mcp`，认证方式选 **OAuth**，客户端 ID/密钥留空（由动态注册生成）。
-2. ChatGPT 打开 Gateway 的批准页，显示应用名称和回调域名。明确选择 Engine、workspace 和 read/write/execute；默认全部不选，未选择不会签发权限。输入管理员用户名和密码（该账号开启了身份验证器时还需当前 TOTP 验证码或一次性恢复码）后点 **Approve**，只读的 `user` 账号无法批准；**Deny** 返回 `access_denied`。每个 TOTP 码只能用一次，刚登录过控制台时请等待下一个验证码。
+2. 在 Gateway 批准页核对应用名称和回调域名。批准会开放所有当前和未来注册设备上名为 `default` 的工作区，允许读、写和执行，无需逐台选择。设备本地仍须允许执行，脚本使用 Engine 系统账户的权限。重新批准会替换原策略并清除技能和凭据分配。只有一位启用的管理员时输入密码即可，多位时还需填写用户名。已启用身份验证器的管理员还须输入当前 TOTP 或未使用的恢复码。只读用户无法批准。点击 **批准** 或 **拒绝**，拒绝会返回 `access_denied`。每个验证码只能使用一次。
 3. 之后 ChatGPT 自动用 refresh token 续期。控制台“Clients → Authorized apps”列出已批准的应用，**Revoke** 立即删除其全部令牌（需近期重新验证密码）。
 
 批准页与控制台登录共享失败限流和审计；批准、撤销分别记录为 `oauth.authorize:<name>`、`oauth.revoke:<id>`。令牌仅以 SHA-256 摘要存于 `reach.db`。匿名注册按客户端地址限流（每小时 20 次）；未批准的注册闲置 1 小时后过期，最多保留 256 个，满额时拒绝新注册而不淘汰正在批准的记录。批准页的待处理请求由 Gateway 签名并随表单提交，不占服务端容量，10 分钟后失效。每个 MCP 会话绑定创建它的身份（Owner、delegated 或某个 OAuth 客户端），换用其他凭证访问该会话返回 404；同一客户端刷新令牌后会话仍可继续使用。若 ChatGPT 访问 `/mcp` 时带有 `Origin`，仍需按下文配置 `REACH_MCP_ALLOWED_ORIGINS`。反向代理需将 `/.well-known/oauth-*` 与 `/oauth/*` 转发到 Gateway（仓库的 Caddy 配置已整站转发）。
@@ -133,7 +133,7 @@ mkdir -p "$HOME/.local/share/reach/mcp/dist" "$HOME/.config/reach"
 chmod 700 "$HOME/.local/share/reach" "$HOME/.config/reach"
 install -m 644 packages/grok-bot-mcp-connector/package.json \
   "$HOME/.local/share/reach/mcp/package.json"
-for module in main config gateway server tools protocol invoker result version; do
+for module in main config gateway server tools protocol invoker rpc-diagnostics result version; do
   install -m 644 "packages/grok-bot-mcp-connector/dist/$module.js" \
     "$HOME/.local/share/reach/mcp/dist/$module.js"
 done
@@ -247,6 +247,8 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 只有获得明确授权的客户端主体才能看到这些工具。下文使用 HTTP 名称。内置 stdio 先选择设备，再使用点号名称，例如 `credential.request`。动态模式省略 deviceId。全程使用同一个会话。
 
+按提示完成身份复验，重新核对审批内容并明确批准。审批页不可用或过期时请先核对原请求。处于 `depositing` 时，Gateway 可以在原会话内额外用最多两秒查询一次缺失的回执。轮询不会再次投递。审批结果未确认时请查询状态，不要自动重交审批。
+
 1. 调用 `credential_request({deviceId:"engine-a",consumerId:"synthetic",operation:"login",target:"https://login.example.test/"})`。设备连接中时，等待兼容设备就绪。返回 authorizationId、state、expiresAt 和 approvalUrl。私下将 HTTPS 链接交给指定审批人，并独立核对控制台来源。不要在聊天里索取密码，也不要将密码写入工具参数。
 2. 调用 `credential_status({deviceId:"engine-a",authorizationId})`。只有 granted 响应包含 handle。日志里不要记录链接、ID 和句柄。
 3. 仅调用一次 `credential_invoke({deviceId:"engine-a",authorizationId,handle})`。轮询状态获取回执。领取后仍需确认登录结果。分别查看 outcome 和 retention。
@@ -260,4 +262,16 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 在临时 Linux 环境运行 `bash scripts/test-credential-linux.sh` 演练。测试使用断网容器内的回环连接、独立服务身份和合成值，检查拒绝、单次批准、重放拒绝和 retention 为 none 的回执。测试环境之外应验证 HTTPS。
 
+默认测试先读取对照文件，再通过断网容器内的 WebSocket 转发器分别延迟和丢弃投递回执、阻断单向和双向流量、丢弃关闭请求。设备可达时须能单次核实原授权。断流时审批结果须保持未确认，双方须释放会话，并能在新会话中重新读取对照文件。
+
+在获准的测试环境中与指定审批人安排十个互不重叠的一分钟时段。每轮新建会话，遇到 wanted、pending 或 connecting 时在时段内继续等待 ready。读取非敏感对照文件，申请单次合成凭据，由审批人复验并批准。确认 granted 后仅调用一次，核对 consumed、成功且无留存的回执并关闭会话。私下记录各阶段耗时，分别统计漏跑、受阻和未完成的时段。需十轮完整通过，自动审批演练不计入人工验收。
+
 隔离存储可用时，审批人可主动选择保存一小时，或批准使用一次已匹配的凭据。每次使用都需要重新申请并审批。先保存再登录，存储失败会阻止登录。要撤销已存凭据，请执行[本地移除步骤](../reference/protocol.md#private-retention-on-linux)。仅取消请求会保留已存凭据。
+
+### 凭据状态查询
+
+状态查询成功只说明取得了当前信息。只有 consumed 回执且 outcome 为 `success` 才能确认使用成功。结果为 `unknown` 时查看 `result._meta["reach/diagnostic"]`，在原会话查询原授权。未收到授权 ID 时，交由运维人员按诊断编号核查。超时后不要自动重提审批或调用。
+
+### RPC 失败后的处理
+
+从 `result._meta["reach/diagnostic"]` 或 JSON-RPC 的 `error.data` 读取 `code`、`stage`、`execution`、`nextAction` 和 `diagnosticId`。写入返回 `DEADLINE_EXCEEDED / reply / unknown / reread` 时可能已提交，先重读并核对修订号。进程启动结果未知时，在原会话按原 launchId 查询状态。只有确认不存在后才能用相同参数和原 launchId 重试。关闭超时应检查会话状态，本地断开不能证明远端清理完成。不要重放部分执行的批次。原会话不可用时请授权运维人员按诊断编号核查。

@@ -1,8 +1,9 @@
+import { Attempt, currentAttempt } from "./mcp/rpc-diagnostics.js";
 import { isSkill, skillParams, skillResults, type SkillKey } from "./skills.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { canonicalizeInvocation } from "./canonical.js";
-import { operationClass, permits, visibleWorkspaces, type ClientPermission } from "./client-policy.js";
+import { allowsOperation, coversEngine, operationClass, permits, visibleWorkspaces, type WorkspacePolicy } from "./client-policy.js";
 import { ClientAccess, ClientAccessError } from "./console-api/client-access.js";
 import type { CallerContext, GatewayEvents } from "./console-api/events.js";
 import type { GrantAuthority } from "./grants.js";
@@ -108,20 +109,20 @@ export class ClientAuthorization {
     return principal;
   }
 
-  private policy(principalId: string): { global: boolean; permissions: readonly ClientPermission[] } {
-    if (principalId === "controller" || principalId === "loopback" || !this.access) return { global: true, permissions: [] };
+  private policy(principalId: string): WorkspacePolicy & { global: boolean } {
+    if (principalId === "controller" || principalId === "loopback" || !this.access) return { global: true, allEnginesDefault: false, permissions: [] };
     try {
       const client = this.access.get(principalId);
-      return { global: client.revokedAt === null && client.legacyGlobal, permissions: client.revokedAt === null ? client.permissions : [] };
+      if (client.revokedAt === null) return { global: client.legacyGlobal, allEnginesDefault: client.allEnginesDefault, permissions: client.permissions };
     } catch (error) {
       if (!(error instanceof ClientAccessError && error.status === 404)) throw error;
-      return { global: false, permissions: [] };
     }
+    return { global: false, allEnginesDefault: false, permissions: [] };
   }
 
   visible(principalId: string, engineId: string): boolean {
     const policy = this.policy(principalId);
-    return policy.global || visibleWorkspaces(policy.permissions, engineId).length > 0;
+    return policy.global || coversEngine(policy, engineId);
   }
 
   canMethod(principalId: string, method: string): boolean {
@@ -129,7 +130,7 @@ export class ClientAuthorization {
     const operation = operationClass(method);
     const policy = this.policy(principalId);
     if (isSkill(method)) return policy.global || !!this.access?.hasSkill(principalId);
-    return operation !== undefined && (policy.global || policy.permissions.some(permission => permission[operation]));
+    return operation !== undefined && (policy.global || allowsOperation(policy, operation));
   }
 
   private authority(principal: AuthenticatedPrincipal, engineId: string): GrantAuthority {
@@ -202,7 +203,7 @@ export class ClientAuthorization {
     if (this.context.getStore()) this.require(principalId);
     const status = api.status();
     const policy = this.policy(principalId);
-    const workspaces = new Set(visibleWorkspaces(policy.permissions, engineId));
+    const workspaces = new Set(visibleWorkspaces(policy, engineId));
     const workspaceAllowed = (workspace: string): boolean => policy.global || workspaces.has(workspace);
     const bound = this.binding(engineId, api);
     const own = bound?.api === api && bound.principalId === principalId && bound.sessionId === status.sessionId;
@@ -211,13 +212,13 @@ export class ClientAuthorization {
       ...(own && status.methods?.includes("credential.prepare") && this.vault?.visible(principalId,engineId) ? {credentialVault:true} : {}),
       ...(own ? { sessionId, leaseExpiresAt, endpoint, ownerLabel: status.ownerLabel } : {}),
       workspaces: status.workspaces?.filter(workspaceAllowed),
-      processWorkspaces: status.processWorkspaces?.filter(workspace => policy.global || permits(policy.permissions, engineId, workspace, "process.run")),
+      processWorkspaces: status.processWorkspaces?.filter(workspace => policy.global || permits(policy, engineId, workspace, "process.run")),
       methods: status.methods?.filter(method => {
         if (method.startsWith("credential.")) return false;
         if (policy.global) return true;
         if (isSkill(method)) return !!this.access?.hasSkill(principalId, engineId);
         const operation = operationClass(method);
-        return operation !== undefined && policy.permissions.some(permission => permission.engineId === engineId && permission[operation]);
+        return operation !== undefined && allowsOperation(policy, operation, engineId);
       }),
     };
   }
@@ -235,16 +236,28 @@ export class ClientAuthorization {
     const authorizeWorkspace = (workspace: unknown, method: string): void => {
       const policy = this.policy(principalId);
       if (operationClass(method) !== undefined && policy.global) return;
-      if (typeof workspace !== "string" || !permits(policy.permissions, engineId, workspace, method)) throw new GatewayHttpError("/policy", 403, "PERMISSION_DENIED");
+      if (typeof workspace !== "string" || !permits(policy, engineId, workspace, method)) throw new GatewayHttpError("/policy", 403, "PERMISSION_DENIED");
     };
     const skillAllowed = (key?: SkillKey) => this.policy(principalId).global
       ? !key || key.source === "local" || !!this.access?.skills.confirmed(engineId, key)
       : !!this.access?.hasSkill(principalId, engineId, key);
-    const auditSkillDenial = (method: string, caller?: CallerContext, requestId?: unknown) => {
+    const deny = (code: string, caller?: CallerContext, requestId?: unknown, method?: string) => {
+      const attempt = currentAttempt() ?? new Attempt(this.logger);
+      if (attempt.terminal) return;
+      if (method) attempt.method = method;
+      const stage = code === "UNAUTHORIZED" ? "auth" : code === "INVALID_PARAMS" ? "validation" : "policy";
+      attempt.record(code, stage, attempt.attempted ? "unknown" : "rejected");
+      attempt.observation = "denied";
+      // Supersede any deferred Engine success even when there is no console.
+      attempt.log("terminal");
+      const skill = isSkill(attempt.method);
+      const credential = attempt.method === "credential.request";
       this.events?.emit("rpc.denied", {
-        engineId, method, methodClass: "skill", caller: caller && { ...caller, principalId },
+        ...attempt.fields(), engineId, caller: caller && { ...caller, principalId },
         requestId: typeof requestId === "string" ? requestId : undefined,
-        stage: "policy", outcome: "denied", code: "SKILL_NOT_FOUND",
+        method: skill || credential || operationClass(attempt.method) ? attempt.method : undefined,
+        methodClass: skill ? "skill" : credential ? "control" : undefined,
+        stage: stage === "auth" ? "auth" : "policy", outcome: "denied", code,
       });
     };
     return {
@@ -252,16 +265,7 @@ export class ClientAuthorization {
         allowed: (params, caller) => {
           requireVisible();
           const allowed = this.vault!.allowed(principalId, engineId, params);
-          if (!allowed)
-            this.events?.emit("rpc.denied", {
-              engineId,
-              method: "credential.request",
-              methodClass: "control",
-              caller: { ...caller, principalId },
-              stage: "policy",
-              outcome: "denied",
-              code: "PERMISSION_DENIED",
-            });
+          if (!allowed) deny("PERMISSION_DENIED", caller, undefined, "credential.request");
           return allowed;
         },
         call: async (action, params, caller) => {
@@ -295,7 +299,11 @@ export class ClientAuthorization {
               current,
               caller: { ...caller, principalId },
               lease: Date.parse(api.status().leaseExpiresAt ?? ""),
-              forward: (method, payload) => api.forwardCredential!(sessionId, method, payload),
+              renewLease: () => {
+                if (!current() || api.renew(sessionId).statusCode !== 200 || !current()) return NaN;
+                return Date.parse(api.status().leaseExpiresAt ?? "");
+              },
+              forward: (method, payload, deadline) => api.forwardCredential!(sessionId, method, payload, deadline),
             },
             action,
             params,
@@ -308,7 +316,7 @@ export class ClientAuthorization {
         const parsed = skillParams[method].safeParse(params);
         const key = method !== "skill.list" && parsed.success ? parsed.data as SkillKey : undefined;
         if (skillAllowed(key)) return true;
-        auditSkillDenial(method, caller);
+        deny("SKILL_NOT_FOUND", caller, undefined, method);
         return false;
       },
       status: () => this.view(engineId, api, principalId),
@@ -345,34 +353,38 @@ export class ClientAuthorization {
         if (!api.processGrant) return failure(400, "PROCESS_UNSUPPORTED");
         return api.processGrant(sessionId, scope, this.authority(principal, engineId));
       }),
-      rpc: async (body, caller, _authority, receivedAt) => {
+      rpc: (body, caller, _authority, receivedAt) => (currentAttempt() ?? new Attempt(this.logger)).run(async () => {
+        const attempt = currentAttempt()!;
+        attempt.deferTerminal = true;
+        const refuse = (code: string) => {
+          deny(code, caller, body.requestId);
+          return rpcError(body, code);
+        };
         try {
           const principal = requireVisible();
-          if (principal.kind === "owner" && api.status().status === "none") return api.rpc(body, caller && { ...caller, principalId }, this.authority(principal, engineId), receivedAt);
+          if (principal.kind === "owner" && api.status().status === "none") return await api.rpc(body, caller && { ...caller, principalId }, this.authority(principal, engineId), receivedAt);
           const bound = this.requireOwned(engineId, api, principalId);
-          if (typeof body.method !== "string" || !body.params || typeof body.params !== "object" || Array.isArray(body.params)) return rpcError(body, "INVALID_PARAMS");
+          if (typeof body.method !== "string" || !body.params || typeof body.params !== "object" || Array.isArray(body.params)) return refuse("INVALID_PARAMS");
           let invocation: ReturnType<typeof canonicalizeInvocation>;
           try { invocation = canonicalizeInvocation(body.method, body.params as Record<string, unknown>); }
-          catch { return rpcError(body, "INVALID_PARAMS"); }
+          catch { return refuse("INVALID_PARAMS"); }
           const { method, params } = invocation;
-          if (method.startsWith("credential.")) return rpcError(body,"PERMISSION_DENIED");
+          attempt.method = method;
+          if (method.startsWith("credential.")) return refuse("PERMISSION_DENIED");
           if (isSkill(method)) {
             const checked = skillParams[method].safeParse(params);
-            if (!checked.success) return rpcError(body, "INVALID_PARAMS");
-            const denied = () => {
-              auditSkillDenial(method, caller, body.requestId);
-              return rpcError(body, "SKILL_NOT_FOUND");
-            };
+            if (!checked.success) return refuse("INVALID_PARAMS");
+            const denied = () => refuse("SKILL_NOT_FOUND");
             const k = method === "skill.list" ? undefined : checked.data as SkillKey;
             if (!skillAllowed(k)) return denied();
             const status = api.status();
-            if (status.status === "ready" && !status.methods?.includes(method)) return rpcError(body, "SKILLS_UNAVAILABLE");
+            if (status.status === "ready" && !status.methods?.includes(method)) return refuse("SKILLS_UNAVAILABLE");
             const reply = await api.rpc(body, caller && { ...caller, principalId }, this.authority(principal, engineId), receivedAt);
             if (!this.valid(principal) || !this.visible(principalId, engineId) || !skillAllowed(k)) return denied();
             if (reply.payload.error) return reply;
             this.requireOwned(engineId,api,principalId,bound.sessionId);
             const parsed = skillResults[method].safeParse(reply.payload.result);
-            if (!parsed.success) return rpcError(body,"INVALID_PARAMS");
+            if (!parsed.success) return refuse("INVALID_PARAMS");
             const value = parsed.data;
             if ("skills" in value) value.skills = value.skills.filter(skillAllowed);
             else if (!k || value.name !== k.name || value.source !== k.source || value.revision !== k.revision ||
@@ -384,11 +396,11 @@ export class ClientAuthorization {
             workspace = undefined;
             if (typeof params.processId === "string") workspace = bound.processes.get(params.processId);
             else if (typeof params.launchId === "string") workspace = bound.launches.get(params.launchId);
-            if (workspace === undefined && !this.policy(principalId).global) return rpcError(body, "PROCESS_NOT_FOUND");
+            if (workspace === undefined && !this.policy(principalId).global) return refuse("PROCESS_NOT_FOUND");
           }
           if (method === "process.list" && workspace === undefined) {
             const policy = this.policy(principalId);
-            if (!policy.global && !policy.permissions.some(permission => permission.engineId === engineId && permission.execute)) return rpcError(body, "PERMISSION_DENIED");
+            if (!policy.global && !allowsOperation(policy, "execute", engineId)) return refuse("PERMISSION_DENIED");
           } else if (principal.kind !== "owner" || operationClass(method) !== undefined) authorizeWorkspace(workspace, method);
           const launchId = method === "process.run" && typeof params.launchId === "string" ? params.launchId : undefined;
           const alreadyReserved = launchId !== undefined && bound.launches.has(launchId);
@@ -403,7 +415,7 @@ export class ClientAuthorization {
                 if (!task || typeof task !== "object" || !("workspace" in task) || typeof task.workspace !== "string") return false;
                 const ownedProcess = "processId" in task && typeof task.processId === "string" && bound.processes.get(task.processId) === task.workspace;
                 const ownedLaunch = "launchId" in task && typeof task.launchId === "string" && bound.launches.get(task.launchId) === task.workspace;
-                return (ownedProcess || ownedLaunch) && permits(policy.permissions, engineId, task.workspace, "process.list");
+                return (ownedProcess || ownedLaunch) && permits(policy, engineId, task.workspace, "process.list");
               });
               result.payload = { ...result.payload, result: { ...payload, processes } };
             }
@@ -413,10 +425,14 @@ export class ClientAuthorization {
           return result;
         } catch (error) {
           if (!(error instanceof GatewayHttpError)) throw error;
-          this.events?.emit("rpc.denied", { engineId, caller: caller && { ...caller, principalId }, requestId: typeof body.requestId === "string" ? body.requestId : undefined, stage: "policy", outcome: "denied", code: error.status === 401 ? "UNAUTHORIZED" : "PERMISSION_DENIED" });
-          return error.status === 403 ? rpcError(body, "PERMISSION_DENIED") : failure(error.status, error.message);
+          const denied = refuse(error.status === 401 ? "UNAUTHORIZED" : "PERMISSION_DENIED");
+          return error.status === 403 ? denied : failure(error.status, error.message);
+        } finally {
+          attempt.deferTerminal = false;
+          if (!attempt.terminal) attempt.publish?.();
+          attempt.publish = undefined;
         }
-      },
+      }),
     };
   }
 }

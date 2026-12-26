@@ -39,6 +39,7 @@ export interface AccessClient {
   expiresAt: number | null;
   policyRevision: number;
   legacyGlobal: boolean;
+  allEnginesDefault?: boolean;
   reviewRequired: boolean;
   permissions: Permission[];
 }
@@ -219,6 +220,8 @@ export function AccessClients({
                         ? t("clients.reviewRequired")
                         : t("clients.reviewed")}
                     </span>
+                  ) : client.allEnginesDefault ? (
+                    <span>{t("clients.automaticAccess")}</span>
                   ) : (
                     client.permissions.map((permission) => (
                       <div
@@ -247,6 +250,7 @@ export function AccessClients({
                     ))
                   )}
                   {!client.legacyGlobal &&
+                    !client.allEnginesDefault &&
                     !client.permissions.length &&
                     t("clients.noAccess")}
                 </td>
@@ -340,6 +344,9 @@ export function AccessClients({
               {(edit.kind === "create" || edit.kind === "policy") && (
                 <>
                   <p>{t("clients.permissionsNote")}</p>
+                  {edit.kind === "policy" && edit.client.allEnginesDefault && (
+                    <p className="notice warn">{t("clients.replaceAutomatic")}</p>
+                  )}
                   {edit.kind === "policy" && edit.client.legacyGlobal && (
                     <p>{t("clients.replaceGlobal")}</p>
                   )}

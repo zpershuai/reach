@@ -274,3 +274,60 @@ it("shortens identity ids, copies the full value and displays approval and last 
   await user.click(within(row).getByRole("button", { name: "Copy" }));
   expect(writeText).toHaveBeenCalledWith(client.id);
 });
+
+const automatic: AccessClient = {
+  ...client, id: "oauth:fixture", kind: "oauth", expiresAt: null,
+  allEnginesDefault: true, permissions: [],
+};
+
+it("explains automatic access and only replaces it after sensitive confirmation", async () => {
+  vi.mocked(api).mockResolvedValue({ clients: [automatic] });
+  const clientPath = `access-clients/${encodeURIComponent(automatic.id)}`;
+  const user = userEvent.setup();
+  const confirm = vi.fn(sensitive);
+  render(<AccessClients engines={[engine]} sensitive={confirm} />);
+  expect(await screen.findByText(/All current and future devices · default · read, write, execute/)).toBeVisible();
+  expect(screen.queryByText("No resource access")).toBeNull();
+  const click = async (name: string) => user.click(await screen.findByRole("button", { name }));
+  await click("Edit permissions");
+  expect(screen.getByText(/Saving replaces automatic access/)).toBeVisible();
+  await click("Cancel");
+  expect(confirm).not.toHaveBeenCalled();
+  await click("Edit permissions");
+  await click("Add resource");
+  await user.selectOptions(screen.getByLabelText("Engine"), engine.id);
+  await user.type(screen.getByLabelText("Workspace"), "docs");
+  await user.click(screen.getByRole("checkbox", { name: "read" }));
+  await click("Confirm change");
+  expect(api).toHaveBeenCalledWith(`${clientPath}/policy`, { permissions: client.permissions }, "PATCH");
+  await click("Edit permissions");
+  await click("Confirm change");
+  expect(api).toHaveBeenCalledWith(`${clientPath}/policy`, { permissions: [] }, "PATCH");
+  await click("Revoke identity");
+  await click("Confirm change");
+  expect(api).toHaveBeenCalledWith(clientPath, undefined, "DELETE");
+  expect(confirm).toHaveBeenCalledTimes(3);
+});
+
+it("shows the rule to viewers without edit or revoke controls even with no devices", async () => {
+  const { SessionProvider } = await import("./session");
+  vi.mocked(api).mockResolvedValue({ clients: [automatic] });
+  render(
+    <SessionProvider value={{ id: 2, username: "viewer", role: "user", totpEnabled: false }}>
+      <AccessClients engines={[]} sensitive={sensitive} />
+    </SessionProvider>,
+  );
+  expect(await screen.findByText(/All current and future devices/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Edit permissions|Revoke identity/ })).toBeNull();
+});
+
+it("allows separate skill assignment on a later device without automatically enabling it", async () => {
+  const { ClientSkills } = await import("./Skills");
+  const skill = { engineId: "later", source: "local", name: "report", revision: "b" };
+  vi.mocked(api).mockResolvedValue({ inventory: [skill], assignments: [] });
+  render(<ClientSkills client={automatic} sensitive={sensitive} reload={vi.fn(async () => {})} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Grant this revision" }));
+  expect(api).toHaveBeenCalledWith("skills/assign", {
+    principalId: automatic.id, policyRevision: automatic.policyRevision, skill, enabled: true,
+  });
+});

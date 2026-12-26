@@ -49,7 +49,18 @@ test("identity-specific assignments survive restart and never follow demotion or
             INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at) VALUES('legacy','legacy','[]','none',1);
             INSERT INTO client_principals(id,kind,display_name,created_at,legacy_global,oauth_client_id) VALUES('oauth:legacy','oauth','legacy',1,1,'legacy')`);
           assert.equal(p.find(input), undefined);
-          assert.equal(p.find({ ...input, principalId: "oauth:legacy" }), undefined);
+          const app = { ...input, principalId: "oauth:legacy" };
+          assert.equal(p.find(app), undefined);
+          clients.approveOAuth("legacy", "legacy");
+          assert.equal(p.find(app), undefined);
+          p.assign(app);
+          assert.ok(p.find(app));
+          clients.approveOAuth("legacy", "legacy");
+          assert.equal(p.find(app), undefined);
+          p.assign(app);
+          clients.setPolicy(app.principalId, []);
+          assert.equal(p.find(app), undefined);
+          assert.equal(p.list().length, 0);
           assert.throws(() => p.assign({ ...input, principalId: "loopback" }));
           const permissions = [
             { engineId: input.engineId, workspace: "docs", read: true, write: false, execute: false },
