@@ -18,11 +18,11 @@ import { Writable } from "node:stream";
 import type { ServerResponse } from "node:http";
 
 const request = { consumerId: "synthetic", operation: "login", target: "https://login.example.test/" };
-export function scenario(events?: GatewayEvents) {
+export function scenario(events?: GatewayEvents, desktopTestEngine?: string, registration = request) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const recipient = "11".repeat(32);
   const record = {
-    ...request,
+    ...registration,
     id: 1,
     principalId: "controller",
     engineId: "engine-a",
@@ -37,7 +37,7 @@ export function scenario(events?: GatewayEvents) {
     find: () => (assigned ? record : undefined),
     list: () => [record],
   } as unknown as CredentialPolicy;
-  const vault = new CredentialCoordinator(policy, privateKey, "https://gateway.example.test", () => now, events);
+  const vault = new CredentialCoordinator(policy, privateKey, "https://gateway.example.test", () => now, events, desktopTestEngine);
   const forwarded: string[] = [];
   const route: CredentialRoute = {
     principalId: record.principalId,
@@ -89,6 +89,56 @@ export function scenario(events?: GatewayEvents) {
     },
   };
 }
+
+const desktop = { consumerId: "desktop", operation: "unlock", target: "desktop-lab" };
+
+test("desktop window accepts a delayed approval and one late invocation on the selected Engine", async () => {
+  const { route, vault, forwarded, advance } = scenario(undefined, "engine-a", desktop);
+  try {
+    const deadline = route.lease + 1500000;
+    let renewals = 0;
+    route.renewLease = () => { renewals++; return deadline; };
+    const { approvalUrl, authorizationId, expiresAt } = await vault.call(route, "request", desktop);
+    assert.equal(expiresAt, deadline);
+    const locator = String(approvalUrl).split("/").pop();
+    const { scope, revision } = vault.review({ locator }, 1)!;
+    assert.equal(scope.useUntil, expiresAt);
+    assert.equal(vault.pendingDesktop("other"), false);
+    advance(190000);
+    const approve = { locator, revision, action: "approve", payload: "11".repeat(49) };
+    assert.equal((await vault.decide(approve, 1))?.state, "granted");
+    advance(1550000);
+    assert.ok(vault.pendingDesktop(route.principalId));
+    const { handle } = await vault.call(route, "status", { authorizationId });
+    assert.ok(handle);
+    await vault.call(route, "invoke", { authorizationId, handle });
+    await vault.call(route, "invoke", { authorizationId, handle });
+    assert.equal(forwarded.filter((m) => m === "credential.invoke").length, 1);
+    assert.equal(renewals, 1);
+    advance(60000);
+    assert.equal(vault.pendingDesktop(route.principalId), false);
+    assert.equal((await vault.call(route, "status", { authorizationId })).handle, undefined);
+  } finally {
+    vault.close();
+  }
+});
+
+test("desktop test leaves other devices and apps unchanged and respects a shorter lease", async () => {
+  for (const [engine, app, limit] of [
+    [undefined, desktop, 55000], ["engine-b", desktop, 55000], ["engine-a", request, 55000],
+    ["engine-a", desktop, 300000],
+  ] as const) {
+    const { route, vault } = scenario(undefined, engine, app);
+    try {
+      const start = route.lease - 300000;
+      const { approvalUrl } = await vault.call(route, "request", app);
+      const locator = String(approvalUrl).split("/").pop();
+      assert.equal(vault.review({ locator }, 1)!.scope.useUntil, start + limit);
+    } finally {
+      vault.close();
+    }
+  }
+});
 
 test("credential coordinator rechecks ownership and never adopts another session", async () => {
   const { route, vault, forwarded, remove } = scenario();

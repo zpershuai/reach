@@ -2,7 +2,7 @@
 
 [English](client-access.md) | 简体中文
 
-Gateway 管理一个管理员账户。该账户管理独立 delegated 或 OAuth 客户端身份；这不是多人账号系统。标签、`X-Reach-Client`、MCP `clientInfo` 和请求正文里的身份字段只用于显示，不能授予权限。所有 REST、HTTP MCP、stdio Connector 调用最终都经过同一 Gateway 策略检查。
+Gateway 管理员可以管理彼此独立的 delegated 和 OAuth 客户端身份。标签、`X-Reach-Client`、MCP `clientInfo` 和请求正文里的身份字段只用于显示，不能授予权限。所有 REST、HTTP MCP、stdio Connector 调用最终都经过同一 Gateway 策略检查。
 
 ## 凭据分工
 
@@ -38,7 +38,7 @@ Delegated 和 OAuth 管理要求启用 `REACH_DATA_DIR`。凭据只保存摘要�
 
 保存为私有 `.reach/devices.json`，执行 `chmod 600 .reach/devices.json`，通过 `REACH_MCP_DEVICES_FILE` 指向它。`controllerToken` 是历史字段名称，不表示该 token 自动获得 Owner 权限。Connector 的本地工具列表不是安全边界，Gateway 始终复核实际凭据。
 
-OAuth 应用使用 [MCP OAuth 流程](mcp_cn.md#chatgpt-等-oauth-客户端remote-http)。批准页要求管理员用户名和密码（该账号开启了身份验证器时还需新鲜 TOTP/恢复码），并明确选择 Engine、workspace 和操作。没有选择不会发放授权码。已连接 Engine 的工作区来自它报告的列表；离线且未报告工作区时需输入 Engine 配置的准确名称，最终由 Engine 校验。新批准绝不继承 legacy 全局权限；重新批准已有应用也会用明确选择的策略替换原策略。
+通过 [MCP OAuth 流程](mcp_cn.md#chatgpt-等-oauth-客户端remote-http)批准应用时，唯一启用的管理员只需输入密码。有多位启用的管理员时还需填写用户名。已启用二次验证的账户还需当前 TOTP 或未使用的恢复码。批准或再次批准将替换原策略，授予所有当前及未来注册设备的 `default` 工作区读、写、执行权限，并清除原有技能和凭据分配。刷新令牌保留当前策略。
 
 ## 操作映射和发现
 
@@ -48,7 +48,11 @@ OAuth 应用使用 [MCP OAuth 流程](mcp_cn.md#chatgpt-等-oauth-客户端remot
 | write | `fs.write`、`fs.edit` |
 | execute | `process.run`、`process.status`、`process.logs`、`process.list`、`process.stop` |
 
-三个权限独立，write/execute 不隐含 read。资源必须同时匹配 Engine ID 和工作区名称，不支持通配符。设备发现只列出可访问的 Engine，工作区、方法、版本和进程列表按当前策略过滤。无权访问和不存在的 Engine 均返回 404，不暴露另一设备的元数据。
+单独配置时，三个操作权限相互独立，资源须精确匹配 Engine ID 和工作区名称，不支持通配符。只授予 `engine-a/docs` 的读取权限时，客户端无法访问 `engine-b`。
+
+OAuth 自动授权允许发现所有已注册的设备，包括离线设备。新设备注册后，原令牌即可发现它。只有名称恰为 `default` 的工作区可用。仅报告 `docs` 的设备没有可用工作区。移除设备会终止对它的访问。旧版全局权限还覆盖其他工作区。受限客户端的技能和凭据申请仍需单独分配。
+
+设备发现只列出可访问的 Engine，工作区、方法、版本和进程列表按当前策略过滤。无权访问和不存在的 Engine 均返回 404，不暴露另一设备的元数据。
 
 execute 还要求 Engine 本地明确启用工作区执行；Gateway 的权限和 grant 无法打开 Engine 上关闭的执行功能。Node 脚本使用 Engine 系统账户的权限，能够访问该账户能访问的系统资源；客户端 API 的工作区限制不能把任意脚本变成操作系统沙箱。允许写脚本文件的客户端可能改变其他可信客户端之后执行的代码，须一并评估信任关系。
 
@@ -106,11 +110,15 @@ OAuth 应用撤销、`/oauth/revoke` 和 refresh token 重放也走统一清理�
 
 `expiresAt` 是 JSON number，不是日期字符串；必须是未来的安全整数。权限布尔字段须完整且为 boolean，重复资源、未知字段、null 策略和通配符均拒绝，失败不部分写入。创建时省略 permissions 等同空数组，显式 null 无效。身份详情包括 `kind`、`name`、`expiresAt`、`revokedAt`、`policyRevision`、`legacyGlobal` 和 `reviewRequired`；名称仅显示，不参与认证。
 
+列表和详情中的 `allEnginesDefault` 是只读字段。自动授权返回 `"allEnginesDefault": true, "legacyGlobal": false, "permissions": []`。保存单独权限（包括空数组）会关闭自动授权。对受限身份，两个标志均为 false 且数组为空时没有工作区权限。
+
 ## 升级和回滚
 
 升级前停止测试环境的 Gateway，在私有位置保存 SQLite 一致性备份及原配置；活动 WAL 数据库不能只复制 `reach.db`。使用 SQLite backup API 或停机后复制完整数据目录。不要在文档清理过程中更换生产凭据或启动/停止现有服务。
 
 schema migration 3 在一个事务中创建身份、凭据和权限表，只把原来 `approved_at` 非空的 OAuth 客户端映射为 `legacy-global`、`review_required`。未批准注册不获得权限。原管理员、Owner/Engine 凭据和 OAuth token 摘要保留，重复启动不重复迁移。失败会回滚表和版本标记。
+
+数据库版本 10 将新标志初始化为关闭，保留已有策略。控制台和 Gateway 一起升级。回滚后须先核对并重新应用快照之后的撤销和权限收窄，再开放访问。
 
 升级后逐项查看 **Review required**：优先 Edit permissions 收紧；若确需继续全局访问，点 Review global access 并确认 Owner 等价风险。确认只去除待复核标记，不把全局身份变成受限身份。公开 readiness 验收不得遗留未复核 legacy 授权。
 

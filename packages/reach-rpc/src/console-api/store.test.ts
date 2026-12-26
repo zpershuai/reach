@@ -15,7 +15,7 @@ test("console storage migrates once, persists data and restricts database permis
       try {
         assert.equal(statSync(store.path).mode & 0o777, 0o600);
         assert.equal(store.db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
-        assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 9);
+        assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 10);
         const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' ORDER BY name").all();
         assert.deepEqual(tables.map(row => row.name), ["activity", "client_credentials", "client_permissions", "client_principals", "client_skills", "clients", "console_sessions", "credential_assignments", "engines", "oauth_clients", "oauth_tokens", "recovery_codes", "settings", "skill_inventory", "skill_managed_copies", "skill_releases", "skill_reports", "skill_targets", "users"]);
         const indexes = store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity'").all();
@@ -110,7 +110,7 @@ test("the single administrator migrates to user admin with TOTP, replay state an
     for (let attempt = 0; attempt < 2; attempt++) {
       const reopened = new ConsoleStore(directory);
       try {
-        assert.equal(reopened.db.prepare("PRAGMA user_version").get()!.user_version, 9);
+        assert.equal(reopened.db.prepare("PRAGMA user_version").get()!.user_version, 10);
         const users = reopened.db.prepare("SELECT id,username,username_key,password_hash,role,totp_secret,last_totp_step,disabled,created_at FROM users").all();
         assert.deepEqual(users.map(row => ({ ...row })), [{ id: 1, username: "admin", username_key: "admin", password_hash: "legacy-hash", role: "admin", totp_secret: "LEGACYSECRET", last_totp_step: 77, disabled: 0, created_at: 1000 }]);
         assert.deepEqual(reopened.db.prepare("SELECT digest,user_id FROM recovery_codes ORDER BY digest").all().map(row => ({ ...row })), [{ digest: "code-a", user_id: 1 }, { digest: "code-b", user_id: 1 }]);

@@ -19,6 +19,7 @@ import {
 } from "./credential-contract.js";
 import { binding, signCommand } from "./credential-signing.js";
 
+export const DESKTOP_TEST_MS = 30 * 60 * 1000;
 export type PublicResult = Record<string, unknown>;
 export interface CredentialRoute {
   principalId: string;
@@ -26,6 +27,7 @@ export interface CredentialRoute {
   sessionId: string;
   policyRevision: number;
   lease: number;
+  renewLease?(): number;
   caller: CallerContext;
   current(): boolean;
   forward(method: CredentialMethod, params: unknown, deadline?: number): Promise<unknown>;
@@ -93,6 +95,7 @@ export class CredentialCoordinator {
     private origin: string,
     private now = Date.now,
     private events?: GatewayEvents,
+    private readonly desktopTestEngine?: string,
   ) {
     this.timer = setInterval(() => this.sweep(), 1000);
     this.timer.unref();
@@ -113,6 +116,18 @@ export class CredentialCoordinator {
         (a) => a.principalId === principalId && (!engineId || a.engineId === engineId) && !!this.policy.find(a),
       );
   }
+  private desktopTest(scope: Pick<Scope, "engineId" | "consumerId" | "operation">) {
+    return scope.engineId === this.desktopTestEngine && scope.consumerId === "desktop" && scope.operation === "unlock";
+  }
+  // A late MCP status call still has to prove the same principal and Engine session.
+  pendingDesktop(principalId: string) {
+    if (!this.desktopTestEngine) return false;
+    for (const e of this.entries.values()) {
+      if (e.scope.principalId === principalId && this.desktopTest(e.scope) &&
+          !terminal.has(e.phase) && this.now() < useScope(e)) return true;
+    }
+    return false;
+  }
   private current(e: Entry) {
     return (
       this.entries.get(e.scope.authorizationId) === e &&
@@ -129,7 +144,8 @@ export class CredentialCoordinator {
         this.entries.delete(id);
         continue;
       }
-      if (!terminal.has(e.phase) && this.now() >= useScope(e) + (e.phase === "claimed" ? 30000 : 0)) {
+      const receiptMs = this.desktopTest(e.scope) ? DESKTOP_TEST_MS : 30000;
+      if (!terminal.has(e.phase) && this.now() >= useScope(e) + (e.phase === "claimed" ? receiptMs : 0)) {
         e.handle = undefined;
         e.phase = e.invoked ? "unknown" : "expired";
       }
@@ -200,7 +216,9 @@ export class CredentialCoordinator {
       ...e.scope,
       mode,
       retainUntil: mode === "save" ? this.now() + 3600000 : 0,
-      useUntil: Math.min(this.now() + 55000, e.scope.expiresAt),
+      useUntil: mode === "once" && this.desktopTest(e.scope)
+        ? e.scope.expiresAt
+        : Math.min(this.now() + 55000, e.scope.expiresAt),
     };
     const revision = random();
     e.review = { revision, scope };
@@ -316,7 +334,11 @@ export class CredentialCoordinator {
         this.entries.delete(old.scope.authorizationId);
     }
     const { revision, keyId, approverId } = assignment;
-    const expiresAt = Math.min(route.lease, this.now() + 300000);
+    const test = this.desktopTest(assignment);
+    // Refresh once before signing. Status, approval and invoke never move the deadline.
+    if (test && route.renewLease) route.lease = route.renewLease();
+    const windowMs = test ? DESKTOP_TEST_MS : 300000;
+    const expiresAt = Math.min(route.lease, this.now() + windowMs);
     if (!(expiresAt > this.now())) return unavailable();
     const scope: Scope = {
       engineId,
@@ -343,7 +365,7 @@ export class CredentialCoordinator {
       locator: random(),
       recipient: "",
       invoked: false,
-      removedAt: expiresAt + 300000,
+      removedAt: expiresAt + windowMs,
     };
     this.entries.set(scope.authorizationId, e);
     const attempt = currentAttempt();

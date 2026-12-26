@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
-import { api, errorText } from "./api";
+import { api, ApiError, errorText } from "./api";
 import { useT } from "./i18n";
 import type { SensitiveAction } from "./Devices";
 import type { Engine } from "./types";
 import type { AccessClient } from "./AccessClients";
+
+const fields = ["consumerId", "operation", "target", "revision", "keyId"] as const;
+type Field = (typeof fields)[number];
 
 interface Directory {
   assignments: {
@@ -32,21 +35,68 @@ export function VaultAssignments({
   const { t } = useT();
   const [directory, setDirectory] = useState<Directory>();
   const [error, setError] = useState<unknown>();
+  const [invalid, setInvalid] = useState<Partial<Record<Field, string>>>({});
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
   const path = "vault/assignments";
   const reload = async () => setDirectory(await api<Directory>(path));
   useEffect(() => {
     void reload().catch(setError);
   }, []);
-  const update = (body: unknown, method = "POST") =>
+  const update = (body: unknown, method = "POST") => {
+    setError(undefined);
+    setSaved(false);
     void sensitive(async () => {
-      await api(path, body, method);
-      await reload();
+      setBusy(true);
+      try {
+        await api(path, body, method);
+        setSaved(method === "POST");
+        await reload();
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.code === "REAUTH_REQUIRED") throw cause;
+        setError(cause);
+      } finally {
+        setBusy(false);
+      }
     });
+  };
+  function submit(form: HTMLFormElement) {
+    setSaved(false);
+    setError(undefined);
+    const data = new FormData(form);
+    const errors: Partial<Record<Field, string>> = {};
+    const values: Partial<Record<Field, string>> = {};
+    for (const key of fields) {
+      const value = String(data.get(key) ?? "");
+      values[key] = value;
+      if (key === "revision" || key === "keyId") {
+        if (!/^[a-f0-9]{64}$/.test(value))
+          errors[key] = t("vault.invalidHash", { length: value.length });
+      } else {
+        const max = key === "target" ? 512 : 128;
+        const index = value.search(/[^!-~]/);
+        if (index >= 0) errors[key] = t("vault.invalidCharacter", { position: index + 1 });
+        else if (!value || value.length > max) errors[key] = t("vault.invalidLength", { max });
+      }
+    }
+    setInvalid(errors);
+    const first = fields.find(key => errors[key]);
+    if (first) {
+      form.querySelector<HTMLInputElement>(`input[name="${first}"]`)?.focus();
+      return;
+    }
+    update({
+      principalId: data.get("principalId"),
+      engineId: data.get("engineId"),
+      approverId: Number(data.get("approverId")),
+      ...values,
+    });
+  }
   return (
     <details className="vault-panel">
       <summary>{t("vault.title")}</summary>
       <p className="note">{t("vault.help")}</p>
-      {Boolean(error) && <p role="alert">{errorText(error, t)}</p>}
+      {!directory && Boolean(error) && <p role="alert">{errorText(error, t)}</p>}
       {directory && (
         <>
           {directory.assignments.map((a) => (
@@ -66,17 +116,17 @@ export function VaultAssignments({
                   {t("vault.keyId")} {a.keyId}
                 </code>
               </div>
-              <button className="btn danger" onClick={() => update({ id: a.id }, "DELETE")}>
+              <button className="btn danger" disabled={busy} onClick={() => update({ id: a.id }, "DELETE")}>
                 {t("vault.remove")}
               </button>
             </div>
           ))}
           <form
             className="vault-form"
+            onChange={() => setSaved(false)}
             onSubmit={(e) => {
               e.preventDefault();
-              const input = Object.fromEntries(new FormData(e.currentTarget));
-              update({ ...input, approverId: Number(input.approverId) });
+              submit(e.currentTarget);
             }}
           >
             <label>
@@ -112,21 +162,29 @@ export function VaultAssignments({
                 ))}
               </select>
             </label>
-            {(["consumerId", "operation", "target", "revision", "keyId"] as const).map((k) => (
+            {fields.map((k) => (
               <label key={k}>
                 {t(`vault.${k}`)}
                 <input
                   name={k}
                   required
                   autoComplete="off"
-                  pattern={k === "revision" || k === "keyId" ? "[a-f0-9]{64}" : undefined}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  aria-invalid={Boolean(invalid[k])}
+                  aria-describedby={invalid[k] ? `vault-error-${k}` : undefined}
+                  onChange={() => setInvalid(previous => ({ ...previous, [k]: undefined }))}
                 />
+                {invalid[k] && <span className="error" role="alert" id={`vault-error-${k}`}>{invalid[k]}</span>}
               </label>
             ))}
-            <button type="submit" className="btn">
+            <button type="submit" className="btn" disabled={busy}>
               {t("vault.assign")}
             </button>
           </form>
+          {saved && <p role="status">{t("vault.assigned")}</p>}
+          {Boolean(error) && <p className="error" role="alert">{errorText(error, t)}</p>}
         </>
       )}
     </details>

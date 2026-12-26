@@ -65,6 +65,7 @@ impl Entry {
 }
 #[derive(Default)]
 pub struct Vault {
+    desktop_test_engine: Option<String>,
     entries: HashMap<String, Entry>,
     authority: String,
     owners: HashMap<String, String>,
@@ -74,6 +75,34 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 impl Vault {
+    pub fn with_desktop_test_engine(mut self, engine: Option<String>) -> Self {
+        self.desktop_test_engine = engine;
+        self
+    }
+
+    fn limit(engine: Option<&str>, scope: &Binding, normal_ms: u64) -> u64 {
+        if engine == Some(scope.engine_id.as_str())
+            && scope.consumer_id == "desktop"
+            && scope.operation == "unlock"
+            && matches!(scope.mode.as_str(), "pending" | "once")
+        {
+            30 * 60 * 1000
+        } else {
+            normal_ms
+        }
+    }
+
+    pub fn receipt_timeout(&self, scope: &Binding) -> Duration {
+        Duration::from_millis(Self::limit(
+            self.desktop_test_engine.as_deref(),
+            scope,
+            30_000,
+        ))
+    }
+    fn prepare_timeout(&self, scope: &Binding) -> u64 {
+        Self::limit(self.desktop_test_engine.as_deref(), scope, 300_000)
+    }
+
     pub fn new(authority: String) -> Self {
         Self {
             authority,
@@ -125,7 +154,7 @@ impl Vault {
         let s = &req.command.scope;
         let session = s.session_id.clone();
         if req.method == "credential.prepare" {
-            now.until(s.expires_at, 300_000)?;
+            now.until(s.expires_at, self.prepare_timeout(s))?;
             if req.command.payload.is_empty() {
                 return Ok(json!({"authorizationId":s.authorization_id,"epoch":epoch}));
             }
@@ -179,7 +208,7 @@ impl Vault {
                     }
                 }
             }
-            let deadline = now.until(s.expires_at, 300_000)?;
+            let deadline = now.until(s.expires_at, self.prepare_timeout(s))?;
             let challenge = nonce()?;
             let items = Self::fresh_inventory(self.inventory.get(&consumer.consumer_id), now);
             let result = Prepared {
@@ -218,6 +247,7 @@ impl Vault {
                 _ => false,
             })?;
         }
+        let use_limit = Self::limit(self.desktop_test_engine.as_deref(), s, 60_000);
         let e = self.entries.get_mut(&id).ok_or_else(denied)?;
         let mut pending = s.clone();
         pending.mode = "pending".into();
@@ -228,7 +258,7 @@ impl Vault {
         match req.method.as_str() {
             "credential.deposit" => {
                 check(e.receipt.state == "requested")?;
-                e.deadline = e.deadline.min(now.until(s.use_until, 60_000)?);
+                e.deadline = e.deadline.min(now.until(s.use_until, use_limit)?);
                 e.saving = s.mode == "save";
                 e.delivery = Some(c);
                 e.receipt.state = "granted".into();
@@ -269,7 +299,12 @@ impl Vault {
             }
             e.queued = false;
             e.receipt.state = "claimed".into();
-            e.deadline = now.tick + Duration::from_secs(30);
+            e.deadline = now.tick
+                + Duration::from_millis(Self::limit(
+                    self.desktop_test_engine.as_deref(),
+                    &c.scope,
+                    30_000,
+                ));
             return e.delivery.take();
         }
         None
@@ -334,6 +369,41 @@ mod tests {
             method: format!("credential.{m}"),
             command,
         }
+    }
+    #[test]
+    fn desktop_test_window_is_scoped_and_does_not_renew() {
+        let (_, mut reg, start, mut c) = setup();
+        let after = |ms| Now {
+            ms: start.ms + ms,
+            tick: start.tick + Duration::from_millis(ms),
+        };
+        let mut vault = Vault::default().with_desktop_test_engine(Some(c.scope.engine_id.clone()));
+        assert_eq!(vault.prepare_timeout(&c.scope), 300_000);
+        reg.consumer_id = "desktop".into();
+        reg.operation = "unlock".into();
+        c.scope.consumer_id = reg.consumer_id.clone();
+        c.scope.operation = reg.operation.clone();
+        c.scope.mode = "pending".into();
+        c.scope.challenge.clear();
+        c.scope.use_until = 0;
+        c.scope.retain_until = 0;
+        c.scope.expires_at = start.ms + 1_800_001;
+        assert!(vault.apply(request("prepare", &c), &reg, start).is_err());
+        c.scope.expires_at -= 1;
+        assert!(Vault::default()
+            .apply(request("prepare", &c), &reg, start)
+            .is_err());
+        let prep = vault.apply(request("prepare", &c), &reg, start).unwrap();
+        c.scope.challenge = prep["challenge"].as_str().unwrap().into();
+        c.scope.mode = "once".into();
+        c.scope.use_until = c.scope.expires_at;
+        vault
+            .apply(request("deposit", &c), &reg, after(190_000))
+            .unwrap();
+        vault
+            .apply(request("invoke", &c), &reg, after(1_740_000))
+            .unwrap();
+        assert!(vault.claim("desktop", after(1_800_000)).is_none());
     }
     #[test]
     fn scope_expiry_restart_and_duplicates() {

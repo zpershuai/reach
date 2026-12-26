@@ -13,6 +13,8 @@ const VERSIONS = ["2025-03-26", "2025-06-18"];
 const MAX_BODY = 64 * 1024;
 
 export interface McpHttpOptions {
+  pendingDesktop?: (principal: string) => boolean;
+  desktopIdleMs?: number;
   authorization?: ClientAuthorization;
   events?: GatewayEvents;
   allowedOrigins?: readonly string[];
@@ -151,6 +153,11 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   for (const value of [idleMs, budgetMs, maxSessions, maxQueue]) {
     if (!Number.isSafeInteger(value) || value <= 0) throw new ConfigurationError("MCP limits must be positive safe integers");
   }
+  const idleExpired = (session: HttpSession) => {
+    const elapsed = Date.now() - session.lastUsed;
+    return elapsed >= idleMs &&
+      (elapsed >= (options.desktopIdleMs ?? idleMs) || !options.pendingDesktop?.(session.principal));
+  };
   const sessions = new Map<string, HttpSession>();
   const retired = new Set<HttpSession>();
   const pools = new Map<string, OwnerPool>();
@@ -228,7 +235,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
 
   const sweep = setInterval(() => {
     for (const session of sessions.values()) {
-      if (!session.queued && !session.reading && Date.now() - session.lastUsed >= idleMs) {
+      if (!session.queued && !session.reading && idleExpired(session)) {
         void retire(session).catch(() => undefined);
       }
     }
@@ -277,7 +284,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
       let session = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
       // Another principal's session is reported as unknown so its existence is not revealed.
       if (session && session.principal !== principal) session = undefined;
-      if (session && !session.queued && !session.reading && Date.now() - session.lastUsed >= idleMs) {
+      if (session && !session.queued && !session.reading && idleExpired(session)) {
         void retire(session).catch(() => undefined);
         session = undefined;
       }

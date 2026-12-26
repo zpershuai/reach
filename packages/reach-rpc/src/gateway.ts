@@ -1,4 +1,4 @@
-import { CredentialCoordinator } from "./credential-coordinator.js";
+import { CredentialCoordinator, DESKTOP_TEST_MS } from "./credential-coordinator.js";
 import { CredentialPolicy } from "./console-api/credential-policy.js";
 import { CredentialFailure, negotiateCredentials } from "./credential-contract.js";
 import { Attempt, currentAttempt, httpFailure, reference } from "./mcp/rpc-diagnostics.js";
@@ -89,6 +89,8 @@ const grantRequestSchema = z.object({
 const sessionControlSchema = z.object({ sessionId: z.string().min(1).optional() });
 
 export interface GatewayOptions {
+  /** Opt in one test device. No changes to other Engines or credential consumers. */
+  desktopTestEngine?: string;
   credentialSigningKey?: import("node:crypto").KeyObject;
   console?: ConsoleConfig;
   events?: GatewayEvents;
@@ -150,6 +152,10 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   }
   const registry = new EngineRegistry((registration, verifyEngineToken) => createEngineGateway({
     ...options,
+    ...(options.desktopTestEngine === registration.id ? {
+      sessionDurationMs: options.sessionDurationMs ?? DESKTOP_TEST_MS,
+      sessionIdleMs: options.sessionIdleMs ?? DESKTOP_TEST_MS,
+    } : {}),
     events,
     authentication: authentication ? { controllerToken: authentication.controllerToken, engineId: registration.id } : undefined,
   }, verifyEngineToken,
@@ -177,15 +183,14 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   const access = store ? new ClientAccess(store, options.now, options.logger) : undefined;
   const credentialPolicy = options.credentialSigningKey && store && access ? new CredentialPolicy(store, access, options.now) : undefined;
   const gateway = Object.assign(createServer(), { registry, events, audit });
-  const oauth = store && options.console && auth ? new OAuthServer(store, options.console, auth, options.now, access,
-    () => [...registry.apis].map(([engineId, api]) => ({ engineId, workspaces: api.status().workspaces }))) : undefined;
+  const oauth = store && options.console && auth ? new OAuthServer(store, options.console, auth, options.now, access) : undefined;
   const isLoopback = (): boolean => {
     const address = gateway.address();
     return typeof address === "object" && address !== null && ["127.0.0.1", "::1"].includes(address.address);
   };
-  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events) : undefined;
+  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events,options.desktopTestEngine) : undefined;
   const authorization = new ClientAuthorization(access, authentication?.controllerToken, token => (oauth ?? options.mcp?.oauth)?.verify(token), events, options.logger, vault);
-  const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, { ...options.mcp, events, oauth: oauth ?? options.mcp?.oauth, authorization }, isLoopback);
+  const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, { ...options.mcp, desktopIdleMs: DESKTOP_TEST_MS, pendingDesktop: principal => vault?.pendingDesktop(principal) ?? false, events, oauth: oauth ?? options.mcp?.oauth, authorization }, isLoopback);
   const unsubscribeAccess = access?.subscribe(change => {
     vault?.invalidate();
     authorization.invalidate(change.principalId, registry.apis);

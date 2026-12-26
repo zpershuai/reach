@@ -29,6 +29,10 @@ export const zhCN: Messages = {
     revision: "程序文件 SHA-256",
     keyId: "接收方公钥 SHA-256",
     assign: "保存分配",
+    assigned: "已保存分配。每次使用仍需审批。",
+    invalidHash: "需要 64 位小写十六进制字符（0–9、a–f），当前长度为 {{length}}。",
+    invalidCharacter: "请检查第 {{position}} 个字符。只允许可见 ASCII 字符，不能包含空格。",
+    invalidLength: "请输入 1 至 {{max}} 个字符。",
     remove: "移除分配",
   },
   app: {
@@ -334,6 +338,8 @@ export const zhCN: Messages = {
     expiry: "凭据到期时间",
     permissionsNote:
       "默认不选择任何权限，各项操作独立授权。执行操作以 Engine 账户的系统权限运行可信脚本，并非沙箱。",
+    automaticAccess: "所有当前及未来新增设备 · default · 读取、写入、执行",
+    replaceAutomatic: "保存将取消所有当前及未来新增设备的 default 自动授权，仅保留下方所选权限。留空保存将移除所有工作区权限。",
     replaceGlobal: "保存后将以以下所选资源替代全局访问权限。",
     selectEngine: "选择 Engine",
     workspace: "工作区",

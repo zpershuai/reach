@@ -1,5 +1,6 @@
 /** Build the pre-diagnostics activity schema in disposable upgrade fixtures. */
-export const legacyActivity = `DROP INDEX activity_diagnostic_id_ts;
+export const legacyActivity = `ALTER TABLE client_principals DROP COLUMN all_engines_default;
+DROP INDEX activity_diagnostic_id_ts;
 DROP INDEX activity_parent_id_ts;
 DROP INDEX activity_operation_ref_ts;
 ALTER TABLE activity DROP COLUMN diagnostic_id;

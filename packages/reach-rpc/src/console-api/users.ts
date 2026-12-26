@@ -35,6 +35,14 @@ export class UserStore {
 
   any(): boolean { return Boolean(this.store.db.prepare("SELECT id FROM users LIMIT 1").get()); }
 
+  /** Only the distinction between zero, one and multiple enabled admins matters for consent. */
+  approvalAdmins(): Pick<ConsoleUser, "id" | "username" | "totpEnabled">[] {
+    return this.store.db.prepare(`SELECT id, username, totp_secret IS NOT NULL AS enrolled
+      FROM users WHERE role='admin' AND disabled=0 LIMIT 2`).all().map(row => ({
+        id: Number(row.id), username: String(row.username), totpEnabled: Boolean(row.enrolled),
+      }));
+  }
+
   list(): ConsoleUser[] { return this.store.db.prepare("SELECT * FROM users ORDER BY id").all().map(view); }
 
   get(id: number): ConsoleUser | undefined {

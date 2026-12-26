@@ -28,6 +28,10 @@ export const en = {
     revision: "Executable SHA-256",
     keyId: "Recipient key SHA-256",
     assign: "Save assignment",
+    assigned: "Assignment saved. Each use still needs approval.",
+    invalidHash: "Enter 64 lowercase hexadecimal digits (0–9, a–f). Current length is {{length}}.",
+    invalidCharacter: "Check character {{position}}. Use printable ASCII without spaces.",
+    invalidLength: "Enter 1 to {{max}} characters.",
     remove: "Remove assignment",
   },
   app: {
@@ -341,6 +345,8 @@ export const en = {
     expiry: "Credential expiry",
     permissionsNote:
       "No permissions are selected by default. Each operation is independent. Execute runs trusted scripts with the Engine account's system privileges; it is not a sandbox.",
+    automaticAccess: "All current and future devices · default · read, write, execute",
+    replaceAutomatic: "Saving replaces automatic access to default on all current and future devices. Only the permissions below will remain. An empty list removes all workspace access.",
     replaceGlobal:
       "Saving replaces global access with only the resources selected below.",
     selectEngine: "Select Engine",

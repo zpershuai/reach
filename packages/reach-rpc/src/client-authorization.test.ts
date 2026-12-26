@@ -25,7 +25,7 @@ const demoInventory = [demoKey, { ...demoKey, source: "managed" }].map(k => ({ .
 const owner = "c".repeat(48);
 const engineTokens = { "engine-a": "e".repeat(48), "engine-b": "f".repeat(48) };
 
-async function fixture(options: { vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
+async function fixture(options: { desktopTestEngine?: string; vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
   // macOS can alias TMPDIR through /var. Engine skill roots must be canonical.
   const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "reach-scoped-clients-"));
   let now = Date.now();
@@ -35,7 +35,7 @@ async function fixture(options: { vault?: boolean; realClock?: boolean; skills?:
   const read = [{ engineId: "engine-a", workspace: "docs", read: true, write: false, execute: false }];
   const write = ["engine-a", "engine-b"].map(engineId => ({ engineId, workspace: "docs", read: true, write: true, execute: false }));
   const clients = {
-    reader: access.create("Reader fixture", now + 60_000, read),
+    reader: access.create("Reader fixture", now + (options.desktopTestEngine ? 3600000 : 60_000), read),
     other: access.create("Other reader fixture", now + 60_000, read),
     writer: access.create("Writer fixture", now + 60_000, write),
     otherWriter: access.create(options.skills ? "Writer fixture" : "Other writer fixture", now + 60_000, write),
@@ -44,7 +44,10 @@ async function fixture(options: { vault?: boolean; realClock?: boolean; skills?:
     otherExecutor: access.create("Other executor fixture", now + 60_000, [{ engineId: "engine-a", workspace: "scripts", read: false, write: false, execute: true }]),
   };
   access.close(); store.close();
-  const gateway = createGateway({ credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
+  const gateway = createGateway({
+    desktopTestEngine: options.desktopTestEngine,
+    mcp: options.desktopTestEngine ? { sessionIdleMs: 300 } : undefined,
+    credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
     authentication: { controllerToken: owner, engineToken: engineTokens["engine-a"], engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: engineTokens["engine-b"] }],
     console: { dataDir: directory, publicOrigin: "https://gateway.example.com", setupToken: "fixture-setup", trustedProxies: [], retentionDays: 30 },
@@ -103,6 +106,8 @@ async function fixture(options: { vault?: boolean; realClock?: boolean; skills?:
                 record: "",
                 canSave: false,
               };
+        if (options.desktopTestEngine && method === "credential.deposit")
+          result = { authorizationId: params.scope.authorizationId, state: "granted", outcome: "none", retention: "none" };
         if (method === "credential.revoke")
           result = { authorizationId: params.scope.authorizationId, state: "cancelled", outcome: "none", retention: "none" };
         if (method === "skill.list") result = { skills: demoInventory };
@@ -928,6 +933,49 @@ async function assignLogin(f: Awaited<ReturnType<typeof fixture>>) {
     keyId: createHash("sha256").update(Buffer.alloc(32, 17)).digest("hex"),
   });
 }
+test("desktop test keeps the original HTTP session through delayed approval", async t => {
+  let simulated = Date.now();
+  t.mock.method(Date, "now", () => simulated);
+  const f = await fixture({ vault: true, desktopTestEngine: "engine-a" });
+  try {
+    await f.setup();
+    const args = { deviceId: "engine-a", consumerId: "desktop", operation: "unlock", target: "lab-desktop" };
+    await f.consoleCall("vault/assignments", {
+      principalId: f.clients.reader.client.id, engineId: args.deviceId, consumerId: args.consumerId,
+      operation: args.operation, target: args.target, approverId: 1, revision: "aa".repeat(32),
+      keyId: createHash("sha256").update(Buffer.alloc(32, 17)).digest("hex"),
+    });
+    const client = await f.mcp(f.clients.reader.token);
+    const call = async (name: string, parameters: Record<string, string>) => {
+      const response = await client.tool("credential_" + name, parameters);
+      assert.equal(response.status, 200);
+      return JSON.parse((await response.json() as any).result.content[0].text);
+    };
+    assert.equal((await call("request", args)).status, "connecting");
+    await f.engine();
+    f.advance(100);
+    simulated += 100;
+    const { authorizationId, approvalUrl, expiresAt } = await call("request", args);
+    assert.equal(expiresAt, simulated + 1800000);
+    const locator = approvalUrl.split("/").pop();
+    const review = await f.consoleCall("vault/lookup", { locator });
+    assert.equal(review.scope.useUntil, expiresAt);
+    f.advance(190000);
+    simulated += 190000;
+    const result = await f.consoleCall("vault/decision", {
+      locator, revision: review.revision, action: "approve", payload: "11".repeat(49),
+    });
+    assert.equal(result.state, "granted");
+    const ref = { deviceId: args.deviceId, authorizationId };
+    const status = await call("status", ref);
+    assert.equal(status.state, "granted");
+    assert.equal(status.expiresAt, expiresAt);
+    assert.equal((await call("cancel", ref)).state, "cancelled");
+  } finally {
+    await f.close();
+  }
+});
+
 test("credential HTTP tools filter, reject secrets, handle cold and busy devices and cancel once", async () => {
   const f = await fixture({ vault: true });
   try {
@@ -1067,5 +1115,64 @@ test("credential approval survives OAuth refresh but not a policy change", async
     assert.equal(original(), false);
   } finally {
     auth.close();
+  }
+});
+
+test("automatic OAuth access follows live registration and filters workspaces, grants and processes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reach-automatic-"));
+  const store = new ConsoleStore(dir);
+  const access = new ClientAccess(store);
+  const auth = new ClientAuthorization(access, owner, () => ({ id: "app" }), undefined, () => {});
+  try {
+    store.db.exec("INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at) VALUES ('app','App','[]','none',1)");
+    access.approveOAuth("app", "App");
+    const principal = auth.authenticate("Bearer fixture", false)!;
+    const registry = new Map<string, EngineApi>();
+    const devices = auth.engines(registry, principal.id);
+    assert.equal(devices.size, 0);
+    let state: EngineStatus = { status: "none", engineVersion: null };
+    let forwarded = 0;
+    const ok = () => ({ statusCode: 200, payload: {} });
+    registry.set("later", {
+      status: () => state,
+      open: sessionId => {
+        state = { ...state, status: "ready", sessionId, methods: ["fs.read", "fs.write", "process.run", "skill.list"],
+          workspaces: ["docs", "Default"], processWorkspaces: ["docs"] };
+        return ok();
+      },
+      renew: ok, close: ok, grant: ok, processGrant: ok,
+      rpc: async body => {
+        forwarded++;
+        const result = body.method === "process.run" ? { processId: "mine" } :
+          { processes: ["mine", "foreign"].map(processId => ({ processId, workspace: "default" })) };
+        return { statusCode: 200, payload: { result } };
+      },
+    });
+    await auth.run(principal, async () => {
+      const device = devices.get("later")!;
+      assert.equal(device.open("session").statusCode, 200);
+      assert.deepEqual(device.status().workspaces, []);
+      assert.deepEqual(device.status().methods, ["fs.read", "fs.write", "process.run"]);
+      state.workspaces = ["default", "docs"];
+      assert.deepEqual(device.status().workspaces, ["default"]);
+      assert.deepEqual(device.status().processWorkspaces, []);
+      assert.equal(device.grant("session", "docs", "x", "fs.write").statusCode, 403);
+      assert.equal(device.processGrant!("session", { workspace: "docs" }).statusCode, 403);
+      const call = async (method: string, params: object) => (await device.rpc({ method, params })).payload;
+      for (const body of [await call("fs.read", { workspace: "docs" }),
+        await call("tool.call", { name: "fs.read", arguments: { workspace: "docs" } })]) {
+        assert.deepEqual(body.error, { code: "PERMISSION_DENIED" });
+      }
+      assert.deepEqual((await call("process.logs", { processId: "foreign" })).error, { code: "PROCESS_NOT_FOUND" });
+      assert.equal(forwarded, 0);
+      state.processWorkspaces = ["default", "docs"];
+      assert.deepEqual(device.status().processWorkspaces, ["default"]);
+      assert.equal((await call("process.run", { workspace: "default" })).error, undefined);
+      assert.deepEqual((await call("process.list", {})).result, { processes: [{ processId: "mine", workspace: "default" }] });
+      registry.delete("later");
+      assert.equal(devices.get("later"), undefined);
+    });
+  } finally {
+    auth.close(); access.close(); store.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
