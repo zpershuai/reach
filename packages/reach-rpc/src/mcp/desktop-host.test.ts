@@ -3,11 +3,10 @@ import test from "node:test";
 import { credentialReply } from "./credential.js";
 import { token } from "../credential-contract.js";
 
-const origin = "https://gateway.example.test";
 const target = "desktop-lab";
 const id = "ab".repeat(32);
 const base = { authorizationId: id, state: "requested", expiresAt: 2000 };
-const legacy = { ...base, approvalUrl: origin + "/console/#vault/" + "cd".repeat(32) };
+const legacy = { ...base, approvalUrl: "https://gateway.example.test/console/#vault/" + "cd".repeat(32) };
 const prompted = { ...base, approvalDelivery: "elicitation" };
 const granted = { authorizationId: id, state: "granted", handle: "11".repeat(32), expiresAt: 1900 };
 const consumed = { authorizationId: id, state: "consumed", outcome: "success", retention: "none" };
@@ -22,14 +21,11 @@ function host() {
   const eligible = () => observation.live && observation.locked && observation.eligible && observation.target === target;
   function begin(value: unknown) {
     if (!eligible() || jobs.has(target)) return;
-    const result = credentialReply("request", {}, value);
+    const result = credentialReply("request", { consumerId: "desktop", operation: "unlock" }, value);
     if (result.isError) return;
     const receipt = JSON.parse((result.content as { text: string }[])[0].text);
     if (receipt.expiresAt <= now) return;
-    if (receipt.approvalUrl) {
-      if (new URL(receipt.approvalUrl).origin !== origin) return;
-      privateLinks.push(receipt.approvalUrl);
-    } else if (receipt.approvalDelivery !== "elicitation") return;
+    if (!["elicitation", "console"].includes(receipt.approvalDelivery)) return;
     jobs.add(target);
     let stopped = false, attempted = false;
     function cancel() {
@@ -61,9 +57,8 @@ function host() {
 }
 
 test("desktop host accepts exactly one delivery field and never repeats a private invitation", () => {
-  const old = host();
-  assert.ok(old.begin(legacy));
-  assert.deepEqual(old.privateLinks, [legacy.approvalUrl]);
+  assert.equal(host().begin(legacy), undefined);
+  assert.ok(host().begin({ ...base, approvalDelivery: "console" }));
   const modern = host();
   for (const invalid of [base, { ...legacy, ...prompted }, { ...prompted, expiresAt: 1000 },
     { ...prompted, approvalDelivery: "other" }, { ...prompted, extra: true },

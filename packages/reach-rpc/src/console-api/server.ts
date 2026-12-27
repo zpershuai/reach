@@ -158,6 +158,11 @@ export class ConsoleServer {
         return;
       }
       const method = request.method;
+      if (this.vault && path === "vault/pending" && method === "POST") {
+        z.object({}).strict().parse(await readBody());
+        sendJson(response, 200, { requests: this.vault.inbox(actor.id) });
+        return;
+      }
       if (this.vault && attempt) {
         const body = await readBody();
         const result = path === "vault/lookup" ? this.vault.review(body, actor.id, attempt) : await this.vault.decide(body, actor.id, attempt);

@@ -14,11 +14,10 @@ The Gateway SHALL serve `/mcp` before Engine routing, authenticate every method 
 - **THEN** it SHALL negotiate MCP 2025-03-26, 2025-06-18 or 2025-11-25, validate subsequent protocol headers, acknowledge notifications with empty 202, support GET notification streams, and support March batches after initialization.
 - **AND** Received HTTP bodies MUST be bounded to 64 KiB; internal RPC metadata MUST NOT reduce this allowance, while forwarded WebSocket envelopes remain bounded.
 
-#### Scenario: Latest handshake for dedicated desktop clients
-- **WHEN** an authenticated OAuth principal configured for required desktop delivery initializes with an older handshake version
-- **THEN** its only supported handshake version is 2025-11-25 and the Gateway offers that revision
-- **AND** subsequent requests must use that revision and explicit URL capability remains necessary for prompting
-- **AND** prefer, legacy and unconfigured principals retain their existing negotiation behavior
+#### Scenario: Independent capabilities for desktop clients
+- **WHEN** a desktop client offers an earlier supported revision
+- **THEN** the Gateway preserves that revision and disables native URL prompts
+- **AND** MCP Apps support depends on the explicit UI extension of this session
 
 #### Scenario: Missing credentials
 - **WHEN** an authenticated Gateway receives an MCP request without a valid credential

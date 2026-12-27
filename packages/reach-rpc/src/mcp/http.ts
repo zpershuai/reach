@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { approvalCard, supportsApp } from "./approval-card.js";
 import { navigation, UrlExchange } from "./elicitation.js";
 import { logDesktopFailure, logInitialize } from "./elicitation-diagnostics.js";
 import { Attempt, currentAttempt, httpFailure } from "./rpc-diagnostics.js";
@@ -25,7 +26,7 @@ export function supportsUrl(version: string, capabilities: object): boolean {
 const MAX_BODY = 64 * 1024;
 
 export interface McpHttpOptions {
-  requiredDesktop?: (principal: string) => boolean;
+  approvalOrigin?: string;
   pendingDesktop?: (principal: string) => boolean;
   desktopIdleMs?: number;
   authorization?: ClientAuthorization;
@@ -50,6 +51,7 @@ interface HttpSession {
   initializeDiagnosticId: string;
   urlDeclared: boolean;
   urlCapable: boolean;
+  appCapable: boolean;
   server: RemoteMcpServer;
   pending?: UrlExchange;
   tail: Promise<unknown>;
@@ -421,21 +423,19 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
           }
           if (stopped || sessions.size + retired.size >= maxSessions) throw new HttpError(503, "MCP session limit reached");
         }
-        // Dedicated desktop principals offer only the latest session-based revision.
-        // The client must accept that version before URL capability can be used.
-        const required = !!oauthClient && options.requiredDesktop?.(principal);
-        const negotiated = !required && VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS.at(-1)!;
+        const negotiated = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS.at(-1)!;
+        const card = supportsApp(params.capabilities) ? approvalCard(options.approvalOrigin) : undefined;
         const id = randomUUID();
         const clientLabel = `${client.name} ${client.version}`.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64).trim() || "MCP client";
         const pool = oauthClient ? attachPool(principal, clientLabel) : undefined;
         session = { id, principal, pool, version: negotiated, initializeDiagnosticId: parent.id,
-          urlDeclared: declaresUrl(params.capabilities), urlCapable: supportsUrl(negotiated, params.capabilities),
+          appCapable: !!card, urlDeclared: declaresUrl(params.capabilities), urlCapable: supportsUrl(negotiated, params.capabilities),
           server: new RemoteMcpServer(authorizedEngines, (message) => output.getStore()!.push(message), negotiated, clientLabel, id, pool?.clients,
-            verified ? method => options.authorization!.canMethod(principal, method) : undefined, verified?.id),
+            verified ? method => options.authorization!.canMethod(principal, method) : undefined, verified?.id, card),
           tail: Promise.resolve(), queued: 0, reading: 0, lastUsed: Date.now(), notifications: new McpNotifications() };
         sessions.set(session.id, session);
         logInitialize(parent, client.name, VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : "other",
-          negotiated, session.urlDeclared, session.urlCapable);
+          negotiated, session.urlDeclared, session.urlCapable, session.appCapable);
         options.events?.emit("client.connected", { caller: session.server.caller });
         response.setHeader("mcp-session-id", session.id);
       } else {
@@ -461,7 +461,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
           }
           await child.run(async () => {
             const receive = () => output.run(messages, () => current.server.receive(message));
-            if (current.urlCapable && message.method === "tools/call") {
+            if (!current.appCapable && current.urlCapable && message.method === "tools/call") {
               await navigation.run(async (url, expiry, valid) => {
                 if (stream || parent.expired || response.destroyed || response.writableEnded) return false;
                 const exchange = new UrlExchange(response, message.id, verified?.grant);

@@ -10,13 +10,13 @@ Let a verified user open a private approval page through the initiating MCP clie
 The Gateway SHALL offer URL elicitation only during an eligible HTTP tool call on a session negotiated as MCP 2025-11-25 with an explicit object-valued `capabilities.elicitation.url` at initialization. Client labels, version alone and capabilities of another session MUST NOT enable it.
 
 #### Scenario: Client advertises both modes
-- **WHEN** an eligible request arrives with both form and URL capabilities
+- **WHEN** an eligible request arrives with both form and URL capabilities but no MCP Apps support
 - **THEN** the Gateway sends one `elicitation/create` with mode `url`, a concise navigation message, a unique elicitationId and the validated URL
 - **AND** it sends no form schema or secret input prompt
 
 #### Scenario: Absent or unusable capability
 - **WHEN** the capability is missing, empty, form-only, malformed or declared under an older negotiated version
-- **THEN** the Gateway treats URL navigation as unsupported and applies the configured delivery policy before starting the interaction
+- **THEN** the Gateway treats URL navigation as unsupported and selects the card or authenticated inbox before starting the interaction
 
 ### Requirement: Private navigation
 The Gateway MUST send only a server-generated HTTPS URL on the configured trusted console origin. The URL MUST carry only an opaque review locator and confer no authority. The Gateway MUST keep the locator out of the message, correlation IDs, model-visible results, errors, diagnostic metadata, activity and logs. It MUST NOT request secrets through MCP.

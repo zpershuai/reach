@@ -4,7 +4,7 @@ import { Attempt, currentAttempt, newRef, type Execution } from "./mcp/rpc-diagn
 import { VaultAudit } from "./console-api/vault-audit.js";
 import { navigation } from "./mcp/elicitation.js";
 import { noteRejection, type Rejection } from "./mcp/elicitation-diagnostics.js";
-import type { Assignment, CredentialPolicy, DesktopDelivery } from "./console-api/credential-policy.js";
+import type { Assignment, CredentialPolicy } from "./console-api/credential-policy.js";
 import type { CallerContext, GatewayEvents } from "./console-api/events.js";
 import {
   CredentialFailure,
@@ -41,7 +41,8 @@ export interface CredentialAccess {
 }
 type Phase = "preparing" | "requested" | "depositing" | "denied" | "invoking" | "cancelling" | Receipt["state"];
 interface Entry {
-  elicited: boolean;
+  grantBound: boolean;
+  inInbox: boolean;
   awaitingNavigation: boolean;
   operationRef: string;
   assignment: Assignment;
@@ -101,7 +102,6 @@ export class CredentialCoordinator {
     private now = Date.now,
     private events?: GatewayEvents,
     private readonly desktopTestEngine?: string,
-    private readonly delivery: ReadonlyMap<string, DesktopDelivery> = new Map(),
   ) {
     this.timer = setInterval(() => this.sweep(), 1000);
     this.timer.unref();
@@ -138,7 +138,7 @@ export class CredentialCoordinator {
     return (
       this.entries.get(e.scope.authorizationId) === e &&
       e.route.current() &&
-      (!e.elicited || e.route.grant?.active() === true) &&
+      (!e.grantBound || e.route.grant?.active() === true) &&
       this.policy.find(e.assignment)?.id === e.assignment.id
     );
   }
@@ -211,6 +211,15 @@ export class CredentialCoordinator {
     return [...this.entries.values()].find(
       (e) => e.locator === locator && e.scope.approverId === actor && e.phase === "requested",
     );
+  }
+  // Only the freshly authenticated approver may retrieve browser review locators.
+  inbox(actor: number) {
+    this.sweep();
+    return [...this.entries.values()]
+      .filter(e => e.inInbox && e.phase === "requested" && e.scope.approverId === actor && this.current(e))
+      .map(({ locator, scope }) => ({
+        locator, engineId: scope.engineId, principalId: scope.principalId, target: scope.target, expiresAt: scope.expiresAt,
+      }));
   }
   review(input: unknown, actor: number, audit?: VaultAudit) {
     const { locator, mode } = z
@@ -325,14 +334,14 @@ export class CredentialCoordinator {
     const assignment = this.policy.find({ ...params, principalId, engineId });
     if (!assignment || !route.current()) return { error: "PERMISSION_DENIED" };
     const desktop = params.consumerId === "desktop" && params.operation === "unlock";
-    const mode = desktop ? this.delivery.get(principalId) ?? "legacy" : "legacy";
+    const grantBound = desktop && principalId.startsWith("oauth:");
     const reject = (reason: Rejection) => {
       if (desktop) noteRejection(reason);
       return unavailable();
     };
-    const navigate = mode === "legacy" ? undefined : navigation.getStore();
-    if (mode === "required" && !navigate) return reject("navigation_unavailable");
-    if (navigate) {
+    // A change in presentation must never change who may complete this request.
+    const navigate = grantBound ? navigation.getStore() : undefined;
+    if (grantBound) {
       if (!route.grant) return reject("grant_missing");
       if (route.grant.subject !== assignment.approverId) return reject("approver_mismatch");
       if (!route.grant.active()) return reject("grant_inactive");
@@ -380,7 +389,8 @@ export class CredentialCoordinator {
       retainUntil: 0,
     };
     const e: Entry = {
-      elicited: !!navigate,
+      grantBound,
+      inInbox: desktop && !navigate,
       awaitingNavigation: !!navigate,
       operationRef: newRef(),
       assignment,
@@ -405,11 +415,12 @@ export class CredentialCoordinator {
       if (!this.current(e) || this.now() >= expiresAt) throw new Error();
       failure = "recipient_mismatch";
       if (createHash("sha256").update(Buffer.from(prep.recipient, "hex")).digest("hex") !== keyId) throw new Error();
-      e.canSave = !navigate && prep.canSave;
-      e.record = navigate ? undefined : prep.record;
+      e.canSave = !desktop && prep.canSave;
+      e.record = desktop ? undefined : prep.record;
       e.recipient = prep.recipient;
       e.scope = { ...scope, challenge: prep.challenge };
       e.phase = "requested";
+      if (e.inInbox) return { authorizationId: scope.authorizationId, state: "requested", expiresAt, approvalDelivery: "console" };
       const approvalUrl = this.origin + "/console/#vault/" + e.locator;
       if (!navigate) return { ...this.view(e), approvalUrl };
       failure = "approval_origin_invalid";
@@ -477,7 +488,7 @@ export class CredentialCoordinator {
     if (
       !e ||
       e.route.principalId !== route.principalId ||
-      (e.elicited && (!route.grant || route.grant.family !== e.route.grant?.family ||
+      (e.grantBound && (!route.grant || route.grant.family !== e.route.grant?.family ||
         route.grant.subject !== e.scope.approverId || !route.grant.active())) ||
       e.route.engineId !== route.engineId ||
       e.route.sessionId !== route.sessionId ||

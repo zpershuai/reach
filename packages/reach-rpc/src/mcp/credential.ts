@@ -23,9 +23,9 @@ const request = base.extend({
     .max(2048)
     .regex(/^https:\/\/[a-zA-Z0-9.\[\]:-]+\/console\/#vault\/[0-9a-f]{64}$/),
 });
-const elicited = base.extend({
+const desktopRequest = base.extend({
   state: z.literal("requested"),
-  approvalDelivery: z.literal("elicitation"),
+  approvalDelivery: z.enum(["elicitation", "console"]),
 });
 const status = z.union([
   base.extend({
@@ -51,16 +51,23 @@ const status = z.union([
     .refine(({ expiresAt: _, ...r }) => receipt.safeParse(r).success),
 ]);
 
-export function credentialReply(action: Action, params: Record<string, unknown>, value: unknown) {
+export function credentialReply(action: Action, params: Record<string, unknown>, value: unknown, cardDevice?: string): Record<string, unknown> {
   const failed = error.safeParse(value);
   if (failed.success) return toolError(failed.data.error);
-  const parsed = (action === "request" ? z.union([request, elicited]) : status).safeParse(value);
+  const desktop = params.consumerId === "desktop" && params.operation === "unlock";
+  const parsed = (action === "request" ? (desktop ? desktopRequest : request) : status).safeParse(value);
   if (
     !parsed.success ||
     (action !== "request" && parsed.data.authorizationId !== params.authorizationId) ||
     (action !== "status" && "handle" in parsed.data)
   )
     return toolError("CREDENTIAL_UNAVAILABLE");
+  if (cardDevice && "approvalDelivery" in parsed.data && parsed.data.approvalDelivery === "console") {
+    return {
+      ...toolText({ ...parsed.data, approvalDelivery: "app" }),
+      structuredContent: { approvalDelivery: "app", deviceId: cardDevice, expiresAt: parsed.data.expiresAt },
+    };
+  }
   const result = toolText(parsed.data);
   const receipt = parsed.data;
   const uncertain = receipt.state === "unknown" || ("outcome" in receipt && receipt.outcome === "unknown");

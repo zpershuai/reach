@@ -34,6 +34,13 @@
 - [x] 5.3 Run `npm --prefix packages/reach-rpc test` and the relevant console approval tests. Confirm prior link delivery, delayed approval, cancellation, lost acknowledgments, GET notifications and session cleanup remain covered.
 - [ ] 5.4 Verify a compatible external host on a qualified client in an isolated authorized test environment before enabling that path. Confirm one consent prompt, browser-only input, decline, timeout, one successful use with no retention and independent desktop confirmation. Keep real reports private and distinguish synthetic results from observed client support.
 
-## 6. Negotiate the latest session protocol for required delivery
+## 6. Superseded pilot negotiation
 
 - [x] 6.1 Scope the latest handshake revision to required OAuth principals. Test older offers, subsequent headers, missing capability, and unchanged legacy and prefer sessions. Document the connection impact and verify with an isolated client.
+
+## 7. Automatic cross-client approval
+
+- [x] 7.1 Retire per-client modes and keep ordinary protocol negotiation.
+- [x] 7.2 Add a standard MCP Apps card and an approver-only console inbox. Use link-free receipts for all desktop paths.
+- [x] 7.3 Cover capability precedence, missing or malformed declarations, click-only navigation, console review and grant isolation with synthetic clients.
+- [ ] 7.4 Confirm rendering and prompts on real clients independently. Record only private observations.

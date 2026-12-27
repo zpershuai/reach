@@ -38,8 +38,7 @@ export function scenario(events?: GatewayEvents, desktopTestEngine?: string, reg
     find: () => (assigned ? record : undefined),
     list: () => [record],
   } as unknown as CredentialPolicy;
-  const vault = new CredentialCoordinator(policy, privateKey, origin, () => now, events, desktopTestEngine,
-    elicit ? new Map([[record.principalId, "required"]]) : undefined);
+  const vault = new CredentialCoordinator(policy, privateKey, origin, () => now, events, desktopTestEngine);
   const forwarded: string[] = [];
   const route: CredentialRoute = {
     grant: elicit ? { family: "fixture", subject: 1, active: () => true } : undefined,
@@ -108,9 +107,12 @@ test("desktop window accepts a delayed approval and one late invocation on the s
     const deadline = route.lease + 1500000;
     let renewals = 0;
     route.renewLease = () => { renewals++; return deadline; };
-    const { approvalUrl, authorizationId, expiresAt } = await vault.call(route, "request", desktop);
+    const { approvalDelivery, authorizationId, expiresAt } = await vault.call(route, "request", desktop);
+    assert.equal(approvalDelivery, "console");
     assert.equal(expiresAt, deadline);
-    const locator = String(approvalUrl).split("/").pop();
+    const [{ locator }] = vault.inbox(1);
+    assert.deepEqual(vault.inbox(2), []);
+    assert.equal(vault.review({ locator, mode: "save" }, 1), undefined);
     const { scope, revision } = readyReview(vault, locator);
     assert.equal(scope.useUntil, expiresAt);
     assert.equal(vault.pendingDesktop("other"), false);
@@ -142,7 +144,7 @@ test("desktop test leaves other devices and apps unchanged and respects a shorte
     try {
       const start = route.lease - 300000;
       const { approvalUrl } = await vault.call(route, "request", app);
-      const locator = String(approvalUrl).split("/").pop();
+      const locator = app === desktop ? vault.inbox(1)[0].locator : String(approvalUrl).split("/").pop();
       assert.equal(readyReview(vault, locator).scope.useUntil, start + limit);
     } finally {
       vault.close();
