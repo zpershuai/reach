@@ -148,7 +148,7 @@ pub(super) fn authorize_credential(
         } else {
             cmd.scope.use_until
         };
-        // A pending desktop review can span renewals. Deposit and use still require the live lease.
+        // The signed desktop deadline can span renewals. Each call still needs a live lease.
         let now = now.max(0) as u64;
         let limit = cmd
             .scope

@@ -154,7 +154,7 @@ export class CredentialCoordinator {
         continue;
       }
       // Only the original, still-authorized session may wait beyond its first lease.
-      if ((e.phase === "requested" || (e.phase === "granted" && this.desktopTest(e.scope))) &&
+      if ((e.phase === "requested" || e.phase === "granted") &&
           isDesktop(e.scope) && e.route.renewLease && e.route.lease < useScope(e) &&
           this.now() < useScope(e) && e.route.lease <= this.now() + 60_000) {
         const lease = e.route.renewLease(useScope(e));
@@ -249,7 +249,7 @@ export class CredentialCoordinator {
       ...e.scope,
       mode,
       retainUntil: mode === "save" ? this.now() + 3600000 : 0,
-      useUntil: mode === "once" && this.desktopTest(e.scope)
+      useUntil: mode === "once" && isDesktop(e.scope)
         ? e.scope.expiresAt
         : Math.min(this.now() + 55000, e.scope.expiresAt),
     };

@@ -136,9 +136,9 @@ See [mcp.md](mcp.md) for all MCP environment variables.
 
 ### Desktop approval wait
 
-Desktop unlocks can wait up to 30 minutes from creation. Gateway renews the original session with 60 seconds left on its lease and caps the final renewal at the request deadline. Polls never move the deadline. Cancellation, lost authority or loss of the original session stops renewal. The ordinary one-time use window remains at most 55 seconds from review.
+Desktop approval, review and one-time use share the original deadline, at most 30 minutes from request creation. Opening the page, approving and polling never reset it. Gateway renews the original session with 60 seconds left on its lease until use or expiry. Cancellation, lost authority or loss of the original session stops renewal. Other apps keep the 55-second review window.
 
-For 30-minute approvals, upgrade Engine to `0.6.2` or later and verify that Linux Vault accepts 30-minute pending desktop requests. Older Engines reject pending requests beyond the current lease with `CREDENTIAL_UNAVAILABLE`. Older Vaults only support this with `REACH_DESKTOP_TEST_ENGINE` for a designated device. Prefer updating Vault. Allow enough `REACH_PROCESS_MAX_RUNTIME_MS` and watch `timeoutMs` for the wait plus preflight. The default device lease and idle limits can stay unchanged.
+Upgrade Linux Vault and Engine to `0.6.3` or later before upgrading Gateway to `0.14.1` or later. Older versions may reject one-time use across lease renewals. Allow enough `REACH_PROCESS_MAX_RUNTIME_MS` and watch `timeoutMs` for the wait plus preflight. The default device lease and idle limits can stay unchanged.
 
 ## Domain and authentication boundaries
 

@@ -129,7 +129,7 @@ test("ordinary desktop waits renew without polling and never move the approval d
   assert.equal(renewals.length, 8);
   assert.equal(route.lease, deadline);
   const [{ locator }] = vault.inbox(1);
-  assert.equal(readyReview(vault, locator).scope.useUntil, start + elapsed + 55000);
+  assert.equal(readyReview(vault, locator).scope.useUntil, deadline);
   advance(120000);
   assert.deepEqual(vault.inbox(1), []);
   const status = await vault.call(route, "status", { authorizationId: receipt.authorizationId });
@@ -155,12 +155,13 @@ test("desktop renewal stops on revoked authority, cancellation and renewal failu
   }
 });
 
-test("desktop window accepts a delayed approval and one late invocation on the selected Engine", async () => {
-  const { route, vault, forwarded, advance } = scenario(undefined, "engine-a", desktop);
+test("desktop approval and one late invocation share the original deadline across renewals", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { route, vault, forwarded, advance } = scenario(undefined, undefined, desktop);
   try {
     const deadline = route.lease + 1500000;
     let renewals = 0;
-    route.renewLease = () => { renewals++; return deadline; };
+    route.renewLease = limit => ++renewals === 1 ? route.lease : limit;
     const { approvalDelivery, authorizationId, expiresAt } = await vault.call(route, "request", desktop);
     assert.equal(approvalDelivery, "console");
     assert.equal(expiresAt, deadline);
@@ -173,14 +174,19 @@ test("desktop window accepts a delayed approval and one late invocation on the s
     advance(190000);
     const approve = { locator, revision, action: "approve", payload: "11".repeat(49) };
     assert.equal((await vault.decide(approve, 1))?.state, "granted");
-    advance(1550000);
+    advance(50000);
+    t.mock.timers.tick(1000);
+    assert.equal(route.lease, deadline);
+    advance(1500000);
     assert.ok(vault.pendingDesktop(route.principalId));
-    const { handle } = await vault.call(route, "status", { authorizationId });
+    const status = await vault.call(route, "status", { authorizationId });
+    assert.equal(status.expiresAt, deadline);
+    const { handle } = status;
     assert.ok(handle);
     await vault.call(route, "invoke", { authorizationId, handle });
     await vault.call(route, "invoke", { authorizationId, handle });
     assert.equal(forwarded.filter((m) => m === "credential.invoke").length, 1);
-    assert.equal(renewals, 1);
+    assert.equal(renewals, 2);
     advance(60000);
     assert.equal(vault.pendingDesktop(route.principalId), false);
     assert.equal((await vault.call(route, "status", { authorizationId })).handle, undefined);
@@ -189,9 +195,9 @@ test("desktop window accepts a delayed approval and one late invocation on the s
   }
 });
 
-test("desktop test leaves other devices and apps unchanged and respects a shorter lease", async () => {
+test("desktop without renewal respects a shorter lease and leaves other apps unchanged", async () => {
   for (const [engine, app, limit] of [
-    [undefined, desktop, 55000], ["engine-b", desktop, 55000], ["engine-a", request, 55000],
+    [undefined, desktop, 300000], ["engine-b", desktop, 300000], ["engine-a", request, 55000],
     ["engine-a", desktop, 300000],
   ] as const) {
     const { route, vault } = scenario(undefined, engine, app);
