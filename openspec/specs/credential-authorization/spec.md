@@ -141,10 +141,10 @@ The Gateway MUST select a single approval interface for an assigned desktop unlo
 - **AND** only the designated recently authenticated administrator can list active inbox requests and review them, including requests presented by card
 
 ### Requirement: Bounded desktop approval wait
-The Gateway SHALL automatically renew only the original authorized Engine session for a pending desktop unlock, without requiring polls. The deadline MUST be fixed at creation and MUST NOT exceed 30 minutes. The wait MUST NOT extend ordinary one-time use or other operations.
+The Gateway SHALL automatically renew only the original authorized Engine session while a desktop unlock awaits approval or its single use, without requiring polls. The shared deadline MUST be fixed at creation and MUST NOT exceed 30 minutes. Other operations MUST retain their existing limits.
 
 #### Scenario: Waiting past the initial lease
-- **WHEN** the lease approaches expiry while the desktop request remains pending
+- **WHEN** the lease approaches expiry while the desktop request is pending or granted but unused
 - **THEN** the Gateway renews within the original deadline and stops on cancellation, authority loss, ownership change or expiry
 
 #### Scenario: Approval or session expiry

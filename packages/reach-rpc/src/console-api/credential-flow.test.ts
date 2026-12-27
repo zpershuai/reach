@@ -129,11 +129,16 @@ test("ordinary desktop waits renew without polling and never move the approval d
   assert.equal(renewals.length, 8);
   assert.equal(route.lease, deadline);
   const [{ locator }] = vault.inbox(1);
-  assert.equal(readyReview(vault, locator).scope.useUntil, deadline);
-  advance(120000);
+  const { scope, revision } = readyReview(vault, locator);
+  assert.equal(scope.useUntil, deadline);
+  advance(119000);
+  const decision = await vault.decide({ locator, revision, action: "approve", payload: "11".repeat(49) }, 1);
+  assert.equal(decision?.state, "granted");
+  advance(1000);
   assert.deepEqual(vault.inbox(1), []);
   const status = await vault.call(route, "status", { authorizationId: receipt.authorizationId });
   assert.equal(status.state, "expired");
+  assert.equal(status.handle, undefined);
   assert.equal(renewals.length, 8);
 });
 
