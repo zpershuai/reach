@@ -13,6 +13,11 @@ The Engine SHALL run one resident Runtime bound to exactly one configured Gatewa
 - **WHEN** the active session WebSocket closes without an explicit Engine shutdown
 - **THEN** the Runtime drains the session, releases its resources, and resumes heartbeat through `Backoff` when the close is an error
 
+#### Scenario: Heartbeat recovers after intermittent failures
+- **WHEN** an idle heartbeat succeeds following a sequence of failures
+- **THEN** the next failure starts with a one-second backoff
+- **AND** consecutive failed session connections still increase the delay even if the Gateway issues a lease on each attempt
+
 ### Requirement: Renewable Engine session lease
 The Runtime SHALL keep an active session only while it has a valid lease from its configured Gateway. A lease MUST have an absolute expiry and MAY be extended only by a valid Gateway session-renew control message. The Runtime MUST close and drain the session when the lease expires, even if the transport remains connected.
 
