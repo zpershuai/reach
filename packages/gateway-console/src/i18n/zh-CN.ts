@@ -15,6 +15,7 @@ export const zhCN: Messages = {
     granted: "已批准一次使用。",
     denied: "已拒绝请求。",
     expired: "审批页面已关闭。请重新打开原链接查看是否仍可审批。",
+    waiting: "正在等待 MCP 客户端确认。确认后，本页会自动更新。",
     unavailable: "审批页面不可用或已过期。请先核对原请求，再重新打开审批页面。",
     unknown: "审批结果尚未确认。请先查询请求状态，勿重复提交。",
     title: "凭据请求",

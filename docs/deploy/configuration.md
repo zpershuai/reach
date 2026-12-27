@@ -180,3 +180,23 @@ Engine chooses explicit `REACH_WORKSPACES_FILE`, then either `REACH_WORKSPACE_RO
 Example: `{"workspaces":{"docs":{"path":"/home/example/documents","process":false}}}`. Only `workspaces`, each `path` and optional `process` are accepted. Require at least one nonempty name and an existing absolute directory; unknown keys are rejected. Keep Gateway settings and credentials in private service env, never workspace JSON.
 
 File mode polls every two seconds for changed content. Unix `SIGHUP` requests immediate reload on the next loop. A fully valid file applies atomically between requests; invalid, unreadable or deleted files retain the last valid configuration and emit `WORKSPACE_RELOAD_FAILED` without content. Prefer temporary-file rename. Removing/changing roots invalidates cursors and stops affected processes; disabling execution stops processes too. After the ready refresh, clients can call `list_workspaces` again. Upgrade Gateway to 0.7.2 first, then Engine to 0.3.2 for hot reload. Old Gateways cannot revoke old grants on root replacement: use a new name instead. See [Engine](engine.md) for the complete format and behavior.
+
+## Desktop approval delivery
+
+On the Gateway, set `REACH_DESKTOP_APPROVAL` to a JSON array of unique OAuth principal and mode pairs. Leave it unset to preserve private links. Malformed pairs and duplicate principals fail startup. Example shell setting for a dedicated single-user client:
+
+```sh
+export REACH_DESKTOP_APPROVAL='[["oauth:example-client","required"]]'
+```
+
+Replace the principal with the stable ID from Clients. Keep the real setting private. The delivery policy applies to assigned `desktop/unlock` requests.
+
+With `required`, **every tool on this principal’s HTTP MCP connection** uses `2025-11-25`, the latest revision with an `initialize` handshake. A client offering an older revision must switch or disconnect. Use a dedicated principal to avoid disrupting other clients. `legacy` and `prefer` preserve negotiation of older revisions.
+
+| Mode | November HTTP with URL capability | Unsupported client or direct control |
+| --- | --- | --- |
+| legacy (default) | Private link | Private link |
+| prefer | URL prompt | Private link |
+| required | URL prompt | Unavailable before preparation |
+
+First [qualify the client](mcp.md#test-url-navigation-without-credentials), update the desktop host, verify fresh OAuth consent and confirm the same administrator is assigned. Set the response timeout for navigation consent only (default 25 seconds). Browser approval and use retain their own deadlines. To roll back a strict deployment, remove the desktop assignment first, drain pending work and verify access is denied before changing the setting. Preserve the upgraded database. A binary downgrade requires a compatible pre-upgrade backup.

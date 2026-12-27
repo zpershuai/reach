@@ -1,3 +1,5 @@
+# mcp-streamable-http Specification
+
 ## Purpose
 
 Provides hosted, authenticated MCP access to registered Reach Engines.
@@ -5,15 +7,21 @@ Provides hosted, authenticated MCP access to registered Reach Engines.
 ## Requirements
 
 ### Requirement: Authenticated Streamable HTTP transport
-The Gateway SHALL serve `/mcp` before Engine routing, authenticate every method with the Controller token or an OAuth access token (see mcp-oauth), reject unapproved supplied Origins, and permit unauthenticated use only on loopback.
+The Gateway SHALL serve `/mcp` before Engine routing, authenticate every method with the Controller token, a valid delegated credential or an OAuth access token (see mcp-oauth), reject unapproved supplied Origins, and permit unauthenticated use only on loopback.
 
 #### Scenario: Required authenticated streamable http transport behavior
 - **WHEN** a client uses an HTTP MCP session
-- **THEN** It SHALL negotiate MCP 2025-03-26 or 2025-06-18, validate subsequent protocol headers, acknowledge notifications with empty 202, support GET notification streams, and support March batches after initialization.
+- **THEN** it SHALL negotiate MCP 2025-03-26, 2025-06-18 or 2025-11-25, validate subsequent protocol headers, acknowledge notifications with empty 202, support GET notification streams, and support March batches after initialization.
 - **AND** Received HTTP bodies MUST be bounded to 64 KiB; internal RPC metadata MUST NOT reduce this allowance, while forwarded WebSocket envelopes remain bounded.
 
+#### Scenario: Latest handshake for dedicated desktop clients
+- **WHEN** an authenticated OAuth principal configured for required desktop delivery initializes with an older handshake version
+- **THEN** its only supported handshake version is 2025-11-25 and the Gateway offers that revision
+- **AND** subsequent requests must use that revision and explicit URL capability remains necessary for prompting
+- **AND** prefer, legacy and unconfigured principals retain their existing negotiation behavior
+
 #### Scenario: Missing credentials
-- **WHEN** an authenticated Gateway receives an MCP request without the Controller token
+- **WHEN** an authenticated Gateway receives an MCP request without a valid credential
 - **THEN** it returns 401 before creating any session
 
 #### Scenario: Session lifecycle
@@ -21,7 +29,7 @@ The Gateway SHALL serve `/mcp` before Engine routing, authenticate every method 
 - **THEN** it receives a secure Mcp-Session-Id; later missing ids receive 400 and unknown or expired ids receive 404
 
 ### Requirement: Tool list change notifications
-The Gateway SHALL advertise `capabilities.tools.listChanged: true` and offer an authenticated SSE notification stream through GET `/mcp`. POST requests SHALL continue returning JSON. The stream MUST enforce the same Origin, protocol-version and session-principal checks as other MCP requests and require an Accept header containing `text/event-stream`.
+The Gateway SHALL advertise `capabilities.tools.listChanged: true` and offer an authenticated SSE notification stream through GET `/mcp`. Ordinary POST calls SHALL return JSON. Only a call that issues an elicitation uses a request-associated POST event stream. The stream MUST enforce the same Origin, protocol-version and session-principal checks as other MCP requests and require an Accept header containing `text/event-stream`.
 
 #### Scenario: Subscribe or reconnect
 - **WHEN** an initialized MCP client opens or reopens its notification stream
@@ -41,11 +49,11 @@ The Gateway SHALL advertise `capabilities.tools.listChanged: true` and offer an 
 - **AND** the stream carries no POST responses or console audit events and does not promise event replay
 
 ### Requirement: Bounded owned sessions
-HTTP sessions SHALL serialize work with bounded queues and expire after configurable inactivity. Engine cleanup on DELETE, expiry, or shutdown SHALL affect only owned sessions; OAuth ownership MAY span multiple HTTP MCP sessions as defined below.
+HTTP sessions SHALL serialize tool dispatch with bounded queues and expire after configurable inactivity. Engine cleanup on DELETE, expiry, or shutdown SHALL affect only owned sessions; OAuth ownership MAY span multiple HTTP MCP sessions as defined below.
 
 #### Scenario: Required bounded owned sessions behavior
 - **WHEN** a client uses an HTTP MCP session
-- **THEN** Reading bodies, queued work, and running requests SHALL count toward per-session admission limits.
+- **THEN** Reading bodies, queued work, and running requests SHALL count toward per-session admission limits. One additional bounded read slot SHALL be reserved for an outstanding server request when normal admission is full. It MUST NOT admit ordinary work.
 - **AND** Body reads SHALL prevent idle expiry within the request budget.
 - **AND** Retirement SHALL immediately schedule serialized cleanup and reject subsequent tool dispatch, including requests still reading or queued.
 - **AND** Requests SHALL use a configurable response budget defaulting to 25 seconds.
@@ -129,3 +137,34 @@ HTTP MCP SHALL keep a separate disposition per call under its HTTP request refer
 #### Scenario: Concurrent sessions share an owner
 - **WHEN** two sessions for the same OAuth client issue calls with equal JSON-RPC IDs
 - **THEN** the attempts and their deadlines remain distinguishable, and one timeout cannot relabel the other's result
+
+### Requirement: Request-associated elicitation stream
+The Gateway SHALL deliver each server request and the final tool response on the original POST event stream, with independent JSON-RPC IDs for the two directions. GET notification streams MUST remain independent. A started stream MUST end within the original response budget and MUST NOT be replayed.
+
+#### Scenario: Prompt and response
+- **WHEN** an eligible tools/call issues an elicitation
+- **THEN** the client receives the server request before the final result without opening a GET stream
+- **AND** following a valid reply the Gateway sends exactly one final response with the original call ID and ends the stream
+
+#### Scenario: Pending stream ends
+- **WHEN** the deadline expires, the writer stalls, the pending POST disconnects, authority is lost, the session retires or the Gateway closes
+- **THEN** the Gateway releases the waiter and its reserved capacity, bounds buffering to 1 MiB, and ends any open stream without a second HTTP response or automatic replay
+- **AND** an unrelated GET disconnect has no effect on the pending POST
+
+### Requirement: Bounded response admission
+A single JSON-RPC response POST SHALL pass the existing authentication, Origin, version, session, content and body limits. A matching response MUST settle the server request independently of queued tool dispatch and receive empty HTTP 202. No response may execute a tool.
+
+#### Scenario: Busy session
+- **WHEN** normal admission is full behind a waiting call and the matching client response arrives
+- **THEN** the reply can complete within the original deadline, including with an ordinary queue limit of one
+- **AND** extra calls cannot use response capacity to skip the queue
+
+#### Scenario: Control messages during navigation
+- **WHEN** a single authenticated ping or cancellation notification arrives while the tool call awaits navigation
+- **THEN** the Gateway handles it without waiting for serialized tool dispatch, even with a full queue
+- **AND** cancellation interrupts only the original tool call with the matching request ID, session, user and grant
+- **AND** a late navigation response cannot restore the cancelled request
+
+#### Scenario: Invalid response envelope
+- **WHEN** a batch, a response containing both result and error, or a request mixed with response fields is submitted as an elicitation reply
+- **THEN** the Gateway rejects it without dispatch or echoing the payload and maintains the ordinary March batch contract

@@ -91,6 +91,7 @@ const sessionControlSchema = z.object({ sessionId: z.string().min(1).optional() 
 export interface GatewayOptions {
   /** Opt in one test device. No changes to other Engines or credential consumers. */
   desktopTestEngine?: string;
+  desktopApproval?: ReadonlyMap<string, import("./console-api/credential-policy.js").DesktopDelivery>;
   credentialSigningKey?: import("node:crypto").KeyObject;
   console?: ConsoleConfig;
   events?: GatewayEvents;
@@ -188,9 +189,14 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
     const address = gateway.address();
     return typeof address === "object" && address !== null && ["127.0.0.1", "::1"].includes(address.address);
   };
-  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events,options.desktopTestEngine) : undefined;
+  const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events,options.desktopTestEngine,options.desktopApproval) : undefined;
   const authorization = new ClientAuthorization(access, authentication?.controllerToken, token => (oauth ?? options.mcp?.oauth)?.verify(token), events, options.logger, vault);
-  const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, { ...options.mcp, desktopIdleMs: DESKTOP_TEST_MS, pendingDesktop: principal => vault?.pendingDesktop(principal) ?? false, events, oauth: oauth ?? options.mcp?.oauth, authorization }, isLoopback);
+  const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, {
+    ...options.mcp, desktopIdleMs: DESKTOP_TEST_MS,
+    requiredDesktop: principal => options.desktopApproval?.get(principal) === "required",
+    pendingDesktop: principal => vault?.pendingDesktop(principal) ?? false,
+    events, oauth: oauth ?? options.mcp?.oauth, authorization,
+  }, isLoopback);
   const unsubscribeAccess = access?.subscribe(change => {
     vault?.invalidate();
     authorization.invalidate(change.principalId, registry.apis);

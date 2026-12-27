@@ -9,7 +9,7 @@ import type { Socket } from "node:net";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
-import { createMcpHttpHandler } from "./mcp/http.js";
+import { createMcpHttpHandler, supportsUrl } from "./mcp/http.js";
 import { createGateway, MAX_HTTP_BODY_BYTES, MAX_WEBSOCKET_TEXT_BYTES, type GatewayOptions } from "./gateway.js";
 
 const controllerToken = "c".repeat(48);
@@ -118,10 +118,25 @@ test("MCP authenticates every method, validates Origin and only allows unauthent
   }, { authentication: undefined }, "0.0.0.0");
 });
 
+test("November URL support requires explicit per-session URL capability", () => {
+  for (const version of ["2025-03-26", "2025-06-18", "2025-11-25"]) {
+    for (const elicitation of [undefined, {}, { form: {} }, null, { url: [] }, { url: true }, { url: null }])
+      assert.equal(supportsUrl(version, { elicitation }), false);
+    for (const elicitation of [{ url: {} }, { url: {}, form: {} }])
+      assert.equal(supportsUrl(version, { elicitation }), version === "2025-11-25");
+  }
+});
+
 test("MCP negotiates versions and enforces session, initialization and HTTP message semantics", async () => {
   await withGateway(async (url) => {
     const c = await client(url, "2099-01-01");
-    assert.equal(c.initialized.result.protocolVersion, "2025-06-18");
+    assert.equal(c.initialized.result.protocolVersion, "2025-11-25");
+    const november = await client(url, "2025-11-25");
+    assert.equal(november.initialized.result.protocolVersion, "2025-11-25");
+    assert.equal((await november.notify()).status, 202);
+    const ping = { jsonrpc: "2.0", id: 3, method: "ping" };
+    assert.equal((await november.post(ping, { "mcp-protocol-version": "2025-06-18" })).status, 400);
+    assert.equal((await november.post([ping])).status, 400);
     assert.match(c.initialized.result.instructions, /list_workspaces.*before file or process operations/);
     assert.match(c.initialized.result.instructions, /trusted workspace scripts/);
     assert.match(c.initialized.result.instructions, /Engine account privileges/);

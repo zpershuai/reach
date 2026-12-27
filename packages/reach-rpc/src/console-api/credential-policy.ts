@@ -7,6 +7,23 @@ import { identifier, token, target } from "../credential-contract.js";
 import type { ConsoleStore } from "./store.js";
 import { ClientAccessError, type ClientAccess } from "./client-access.js";
 
+export type DesktopDelivery = "legacy" | "prefer" | "required";
+
+export function desktopDelivery(value?: string): ReadonlyMap<string, DesktopDelivery> {
+  const policies = new Map<string, DesktopDelivery>();
+  if (value === undefined) return policies;
+  try {
+    const entry = z.tuple([z.string().max(128).regex(/^oauth:[a-zA-Z0-9_-]+$/), z.enum(["legacy", "prefer", "required"])]);
+    for (const [principal, mode] of z.array(entry).parse(JSON.parse(value))) {
+      if (policies.has(principal)) throw new Error();
+      policies.set(principal, mode);
+    }
+    return policies;
+  } catch {
+    throw new ConfigurationError("REACH_DESKTOP_APPROVAL must be a JSON list of unique [oauth:client-id, legacy|prefer|required] pairs");
+  }
+}
+
 export function signingKey(path: string | undefined) {
   if (path === undefined) return undefined;
   try {

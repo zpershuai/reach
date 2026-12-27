@@ -180,3 +180,23 @@ Engine 按以下顺序选择工作区：显式 `REACH_WORKSPACES_FILE` → 任�
 文件形如 `{"workspaces":{"docs":{"path":"/home/example/documents","process":false}}}`。只允许 `workspaces` 和每项的 `path`、可选 `process`，至少一个非空名称及已存在的绝对目录，拒绝未知键。Gateway 设置和凭证继续放在服务的私有环境文件中，不能放入工作区 JSON。
 
 文件模式每 2 秒轮询并确认内容变化，Unix `SIGHUP` 请求下次循环立即重载。整个文件验证成功后在请求之间原子应用；无效、不可读、删除的文件保留最后有效配置，输出不含文件内容的 `WORKSPACE_RELOAD_FAILED` 诊断。建议写临时文件后重命名。移除/更换根目录会失效对应游标并停止对应进程，关闭执行也会停止进程。会话内刷新 ready 后可重新调用 `list_workspaces`。先升级 Gateway 到 0.7.2；再升级 Engine 到 0.3.2 以启用工作区文件热重载。旧 Gateway 无法在更换根目录时撤销旧 grant，应改用新名称。完整格式及行为见 [Engine](engine_cn.md)。
+
+## 桌面审批入口
+
+在 Gateway 上设置 `REACH_DESKTOP_APPROVAL`，其值为 OAuth 主体和模式组成的 JSON 二元组数组。留空时请取消设置该变量，保持原有私密链接。格式错误或主体重复会阻止启动。以下为专属单用户客户端的 shell 示例。
+
+```sh
+export REACH_DESKTOP_APPROVAL='[["oauth:example-client","required"]]'
+```
+
+将主体替换为客户端页面中的稳定 ID，实际配置应私密保存。审批入口策略适用于已明确分配的 `desktop/unlock`。
+
+使用 `required` 时，**该主体的整个 HTTP MCP 连接**（包括其他工具）只支持 `initialize` 握手协议的最新版 `2025-11-25`。提出旧版本的客户端必须切换到此版本，否则需断开连接。建议使用专属主体，避免影响其他客户端。`legacy` 和 `prefer` 仍可协商旧版。
+
+| 模式 | 十一月版 HTTP 声明 URL 能力 | 不支持的客户端或直接控制接口 |
+| --- | --- | --- |
+| legacy（默认） | 私密链接 | 私密链接 |
+| prefer | URL 提示 | 私密链接 |
+| required | URL 提示 | 准备前拒绝 |
+
+先[验证客户端](mcp_cn.md#无凭据测试-url-导航)，升级桌面宿主，确认新 OAuth 授权与指定审批人为同一管理员。导航选择共用响应时限（默认 25 秒），网页审批和实际使用仍有独立期限。严格模式回滚时先删除桌面分配，清理待审批请求，验证访问已被拒绝，再调整配置。保留升级后的数据库。若要降级程序，请使用升级前的兼容备份。

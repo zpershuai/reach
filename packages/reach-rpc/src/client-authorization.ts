@@ -10,7 +10,10 @@ import type { GrantAuthority } from "./grants.js";
 import { GatewayHttpError } from "./mcp/gateway.js";
 import type { EngineApi, EngineResult, EngineStatus } from "./mcp/in-process.js";
 
+import type { GrantBinding } from "./console-api/oauth.js";
+
 export interface AuthenticatedPrincipal {
+  readonly grant?: GrantBinding;
   readonly id: string;
   readonly kind: "owner" | "delegated" | "oauth";
   readonly revision: number;
@@ -46,20 +49,20 @@ export class ClientAuthorization {
   private closed = false;
 
   constructor(private readonly access: ClientAccess | undefined, private readonly controllerToken: string | undefined,
-    private readonly oauth: ((authorization: string | undefined) => { id: string } | undefined) | undefined,
+    private readonly oauth: ((authorization: string | undefined) => { id: string; grant?: GrantBinding } | undefined) | undefined,
     private readonly events?: GatewayEvents, private readonly logger: (message: string) => void = console.error,
     private readonly vault?: import("./credential-coordinator.js").CredentialCoordinator) {
     this.cleanupTimer = setInterval(() => this.retryCleanup(), 500);
     this.cleanupTimer.unref();
   }
 
-  private issue(id: string, kind: AuthenticatedPrincipal["kind"], valid: () => boolean): AuthenticatedPrincipal {
+  private issue(id: string, kind: AuthenticatedPrincipal["kind"], valid: () => boolean, grant?: GrantBinding): AuthenticatedPrincipal {
     let revision = 0;
     if (kind !== "owner" && this.access) {
       try { revision = this.access.get(id).policyRevision; }
       catch (error) { if (!(error instanceof ClientAccessError && error.status === 404)) throw error; }
     }
-    const principal = Object.freeze({ id, kind, revision, valid });
+    const principal = Object.freeze({ id, kind, revision, valid, grant });
     this.issued.add(principal);
     return principal;
   }
@@ -73,7 +76,7 @@ export class ClientAuthorization {
     const delegated = this.access?.authenticate(authorization);
     if (delegated) return this.issue(delegated.principalId, "delegated", () => this.access!.valid(delegated));
     const oauth = this.oauth?.(authorization);
-    if (oauth) return this.issue(`oauth:${oauth.id}`, "oauth", () => this.oauth?.(authorization)?.id === oauth.id);
+    if (oauth) return this.issue(`oauth:${oauth.id}`, "oauth", () => this.oauth?.(authorization)?.id === oauth.id, oauth.grant);
     if (!this.controllerToken && loopback && (!authorization || !this.access)) return this.issue("loopback", "owner", () => true);
     return undefined;
   }
@@ -295,6 +298,7 @@ export class ClientAuthorization {
               principalId,
               engineId,
               sessionId,
+              grant: principal.grant,
               policyRevision: principal.revision,
               current,
               caller: { ...caller, principalId },

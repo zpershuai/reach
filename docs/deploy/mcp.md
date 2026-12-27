@@ -36,7 +36,7 @@ One HTTP MCP session may own multiple Engines. Contention returns `ENGINE_BUSY`,
 
 `session_close` cannot close another caller's Engine. A busy device not owned by this MCP session returns `ENGINE_BUSY`. Retirement schedules cleanup immediately; POSTs still reading bodies and queued requests return 404 without starting tools. Already-running operations finish before cleanup; timeout does not imply write cancellation.
 
-Initialization returns `Mcp-Session-Id`, required later; missing yields 400, unknown/expired 404 and requires reinitialization. MCP `2025-03-26` and `2025-06-18` are supported; subsequent `MCP-Protocol-Version` must match negotiation. Notifications return empty 202; POST requests return JSON.
+Initialization returns `Mcp-Session-Id`. Subsequent requests without it receive 400. An unknown or expired session returns 404 and requires reinitialization. MCP `2025-03-26`, `2025-06-18` and `2025-11-25` are supported. Only March permits batches. Subsequent `MCP-Protocol-Version` must match negotiation. Notifications return empty 202. Ordinary POST requests return JSON. November sessions declaring `capabilities.elicitation.url: {}` can receive `elicitation/create` on the originating POST SSE stream. POST the JSON-RPC response on the same authenticated session (empty 202). The final tool result ends that stream. Disable proxy buffering. The navigation decision shares the original response deadline (25 seconds by default). There is no event replay. Browser approval runs separately.
 
 Gateway declares `capabilities.tools.listChanged: true`. GET the same `/mcp` with authentication/session/protocol headers and `Accept: text/event-stream` for `notifications/tools/list_changed`. Each session retains one stream; a new GET replaces the old one. Stream disconnect does not close Engines. Initial/reconnected streams receive one invalidation after `notifications/initialized`; reload `tools/list`. HTTP tools are fixed, so heartbeats, device selection and tool calls do not repeatedly notify. Server catalog changes can explicitly notify clients.
 
@@ -44,7 +44,7 @@ Streams heartbeat every 15 seconds and disconnect readers buffering over 1 MiB; 
 
 Default response budget is 25 seconds including queue/execution, idle TTL five minutes. The **whole HTTP JSON body** is limited to 64 KiB including escapes/metadata; existing Caddy `max_size 64KB` is sufficient. WebSocket remains 1 MiB. Read revision before writing; pass `ifMatch` for overwrite/edit or `mode: create` for new files. After timeout reread before retrying: a write may have committed.
 
-The received body defines 64 KiB; internal session/policy/deadline additions do not reduce it. Reading, queued and executing requests all count against the session request limit. Body reads suppress idle expiry but remain within response budget.
+The received body defines 64 KiB; internal session/policy/deadline additions do not reduce it. Reading, queued and executing requests all count against the session request limit. Body reads suppress idle expiry but remain within response budget. While navigation is pending, one extra bounded read can admit the response, a ping or a cancellation notification. Send `notifications/cancelled` with the original tool call ID in `params.requestId` on the same session and grant. Ordinary tool calls still queue.
 
 All methods verify Owner, delegated or OAuth credentials; unauthenticated use is loopback-only. Requests carrying Origin are rejected by default; clients without it work. Inspect the actual host's Origin without recording Authorization. If present, configure observed/approved complete values in comma-separated `REACH_MCP_ALLOWED_ORIGINS`; otherwise leave empty. Never use wildcard/disable checks. See [Configuration](configuration.md) and [Verification](verification.md). Methods A–C below are stdio only.
 
@@ -272,3 +272,26 @@ A successful status call reports what is known. Only a consumed receipt with out
 ### Recovering from an RPC failure
 
 Read `code`, `stage`, `execution`, `nextAction` and `diagnosticId` in `result._meta["reach/diagnostic"]` or JSON-RPC `error.data`. A write with `DEADLINE_EXCEEDED / reply / unknown / reread` may have committed. Read it again and check the revision. After an uncertain launch check process status by the original launchId on the owned session. Retry only after confirmed absence with identical parameters and the same launchId. If close times out, check session state. Local disconnection does not prove remote cleanup. Never replay a partially completed batch. Give the reference to an authorized operator when the original session is unavailable.
+
+## Test URL navigation without credentials
+
+Run `node scripts/elicitation-probe.mjs` from a checkout with Node 24. Register the printed loopback URL as a temporary Streamable HTTP server in an isolated client profile without credentials. The probe accepts only non-browser POSTs without Origin or Authorization. For a remote client use a separately authorized isolated HTTPS test endpoint with access restricted to the test client. Never expose the probe as a production route.
+
+The probe and the Gateway for `required` OAuth principals select `2025-11-25` for the entire session, even when the client offers `2025-06-18`. Compare `offered` and `negotiated` in the probe output. Confirm that the client continues with the negotiated version and declares `elicitation.url`. An empty `elicitation` object or `form` alone cannot enable URL prompts.
+
+Call `probe_navigation` with empty arguments in Codex and ChatGPT separately. Check that the prompt shows the full https://example.com/ destination before any visit. Verify there is no prefetch, navigation stays in an isolated browser and conversation results contain no URL or page data. Try accept, decline, dismiss and a 25-second timeout separately. Accept must return before the browser interaction finishes. Record timing and observations privately. Mark missing evidence unverified and leave that path disabled. Remove the temporary registration and stop the probe.
+
+### Account eligibility for desktop navigation
+
+Use a dedicated single-user OAuth client. Fresh consent records the verified console administrator privately and refresh preserves the binding. Existing grants keep their previous scope and remain unbound. A client label or shared token cannot identify a person. Review permissions **before** reapproval. Reapproval replaces the policy with access to the default workspace across Engines and clears skill and credential assignments. Reapply intended restrictions first, then explicitly assign the exact target to the same administrator. Browser approval still requires fresh verification.
+
+### Desktop host contract
+
+Select [desktop approval delivery](configuration.md#desktop-approval-delivery) for a qualified client. Use `required` to exclude links on unsupported paths. `prefer` can deliver text when URL capability is absent. `legacy` retains the existing flow. No mode falls back after a prompt fails. For rollback withdraw strict assignments before changing policy.
+
+Keep one in-memory job per exact device and target. Start a continuous watch and check eligibility before requesting. Bind the response to its originating call. Accept only an unexpired requested receipt with an opaque authorizationId and expiresAt, plus exactly one delivery field:
+
+- `approvalUrl` requires the registered HTTPS origin and canonical `/console/#vault/` route with a 64-character lowercase hex locator. Present only in the initiating private conversation.
+- `approvalDelivery` equal to `elicitation` means the client already presented navigation. Never ask for a link or a password. The client reply may omit content or supply an empty object. Other input is rejected.
+
+The navigation budget defaults to 25 seconds. Opening the page grants nothing. An early visit shows a waiting message and checks again until the client confirms or the request ends. A valid unused refresh token for the same grant preserves pending approval across access expiry. Refresh before calling again. The approval deadline stays fixed. Only the designated admin can approve one use without retention. Closing the browser alone leaves the request pending. Poll the original request, stop on cancellation, expiry, watch loss, manual unlock or changed target and cancel unused authority. Recheck the original locked desktop immediately before invoking once on granted status. After uncertainty reconcile read-only. Report success only after consumed, outcome success, retention none and independent confirmation of the same ready, unlocked desktop.

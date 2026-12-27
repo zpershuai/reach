@@ -2,7 +2,9 @@
 
 [English](versions.md) | 简体中文
 
-MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.6.0`、Gateway `0.12.0` 和独立 stdio MCP Connector `0.6.0`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
+MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.6.0`、Gateway `0.12.1` 和独立 stdio MCP Connector `0.6.0`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
+
+Gateway `0.12.1` 新增可选的[桌面解锁 URL 审批](configuration_cn.md#桌面审批入口)，使用 HTTP MCP `2025-11-25`。支持该功能的客户端可直接打开审批页，工具结果中不包含审批链接。现有安装默认保留私密链接。
 
 三个组件均支持端到端 RPC 诊断。Gateway `0.12.0` 简化了 MCP OAuth 授权。新授权默认授予所有现有和后续新增设备上 `default` 工作区的读、写和执行权限，仍受各设备本地权限限制。升级不会扩大已有授权范围。
 
@@ -40,7 +42,7 @@ Gateway `0.4.0` 新增 MCP OAuth 授权，支持动态客户端注册、S256 PKC
 
 | 组合 | 状态 | 限制与可见结果 |
 | --- | --- | --- |
-| Gateway 0.12.0 + Engine 0.6.0 + stdio MCP 0.6.0 | 支持（当前） | 配置技能目录并授权后，选择设备并刷新工具列表即可使用技能。HTTP MCP 随 Gateway 更新。 |
+| Gateway 0.12.1 + Engine 0.6.0 + stdio MCP 0.6.0 | 支持（当前） | 配置技能目录并授权后，选择设备并刷新工具列表即可使用技能。HTTP MCP 随 Gateway 更新。 |
 | Gateway 0.7.x + Engine 0.3.x | 支持 | 动态工作区、generation 撤销、执行许可列表全部可用 |
 | Gateway 0.7.x + Engine 0.2.x | 支持，降级 | 文件读写正常；Engine 不上报 generation，只有移除工作区才撤销 grant；不支持工作区文件热重载 |
 | Gateway 0.5–0.6 + Engine 0.3.x | 兼容，不推荐 | 文件读写正常；原名更换根目录后旧写入/执行 grant 最长仍可使用 5 分钟。先升级 Gateway |
@@ -78,7 +80,7 @@ MCP 初始化响应的 `serverInfo.version` 返回当前 MCP 产物版本。所�
 {
   "mcpVersion": "0.6.0",
   "deviceId": "engine-a",
-  "gatewayVersion": "0.12.0",
+  "gatewayVersion": "0.12.1",
   "engineVersion": "0.6.0"
 }
 ```
@@ -92,7 +94,7 @@ MCP 初始化响应的 `serverInfo.version` 返回当前 MCP 产物版本。所�
 更新 Gateway 或 MCP 的包版本，例如：
 
 ```bash
-npm --prefix packages/reach-rpc version 0.12.0 --no-git-tag-version
+npm --prefix packages/reach-rpc version 0.12.1 --no-git-tag-version
 npm --prefix packages/grok-bot-mcp-connector version 0.6.0 --no-git-tag-version
 ```
 

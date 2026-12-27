@@ -5,6 +5,7 @@ import { CredentialCoordinator, type CredentialRoute } from "../credential-coord
 import { binding } from "../credential-signing.js";
 import { CredentialFailure, credentialCommand, type Scope } from "../credential-contract.js";
 import type { CredentialPolicy } from "./credential-policy.js";
+import { navigation } from "../mcp/elicitation.js";
 import { currentAttempt } from "../mcp/rpc-diagnostics.js";
 import { VaultAudit } from "./vault-audit.js";
 import { GatewayEvents } from "./events.js";
@@ -18,13 +19,13 @@ import { Writable } from "node:stream";
 import type { ServerResponse } from "node:http";
 
 const request = { consumerId: "synthetic", operation: "login", target: "https://login.example.test/" };
-export function scenario(events?: GatewayEvents, desktopTestEngine?: string, registration = request) {
+export function scenario(events?: GatewayEvents, desktopTestEngine?: string, registration = request, elicit = false, origin = "https://gateway.example.test") {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const recipient = "11".repeat(32);
   const record = {
     ...registration,
     id: 1,
-    principalId: "controller",
+    principalId: elicit ? "oauth:example-client" : "controller",
     engineId: "engine-a",
     revision: "ab".repeat(32),
     keyId: createHash("sha256").update(Buffer.from(recipient, "hex")).digest("hex"),
@@ -37,9 +38,11 @@ export function scenario(events?: GatewayEvents, desktopTestEngine?: string, reg
     find: () => (assigned ? record : undefined),
     list: () => [record],
   } as unknown as CredentialPolicy;
-  const vault = new CredentialCoordinator(policy, privateKey, "https://gateway.example.test", () => now, events, desktopTestEngine);
+  const vault = new CredentialCoordinator(policy, privateKey, origin, () => now, events, desktopTestEngine,
+    elicit ? new Map([[record.principalId, "required"]]) : undefined);
   const forwarded: string[] = [];
   const route: CredentialRoute = {
+    grant: elicit ? { family: "fixture", subject: 1, active: () => true } : undefined,
     principalId: record.principalId,
     engineId: record.engineId,
     policyRevision: 1,
@@ -92,6 +95,13 @@ export function scenario(events?: GatewayEvents, desktopTestEngine?: string, reg
 
 const desktop = { consumerId: "desktop", operation: "unlock", target: "desktop-lab" };
 
+function readyReview(vault: CredentialCoordinator, locator: string | undefined, audit?: VaultAudit) {
+  assert.ok(locator);
+  const review = vault.review({ locator }, 1, audit);
+  assert.ok(review?.scope);
+  return review;
+}
+
 test("desktop window accepts a delayed approval and one late invocation on the selected Engine", async () => {
   const { route, vault, forwarded, advance } = scenario(undefined, "engine-a", desktop);
   try {
@@ -101,7 +111,7 @@ test("desktop window accepts a delayed approval and one late invocation on the s
     const { approvalUrl, authorizationId, expiresAt } = await vault.call(route, "request", desktop);
     assert.equal(expiresAt, deadline);
     const locator = String(approvalUrl).split("/").pop();
-    const { scope, revision } = vault.review({ locator }, 1)!;
+    const { scope, revision } = readyReview(vault, locator);
     assert.equal(scope.useUntil, expiresAt);
     assert.equal(vault.pendingDesktop("other"), false);
     advance(190000);
@@ -133,7 +143,7 @@ test("desktop test leaves other devices and apps unchanged and respects a shorte
       const start = route.lease - 300000;
       const { approvalUrl } = await vault.call(route, "request", app);
       const locator = String(approvalUrl).split("/").pop();
-      assert.equal(vault.review({ locator }, 1)!.scope.useUntil, start + limit);
+      assert.equal(readyReview(vault, locator).scope.useUntil, start + limit);
     } finally {
       vault.close();
     }
@@ -190,6 +200,16 @@ test("credential diagnostics reject extra receipt fields and redact all sinks", 
   const log = new ActivityLog(store, () => 30);
   try {
     const sentinel = "never-log-cookie";
+    const other = scenario(events, undefined, desktop, true);
+    let locator = "";
+    try {
+      const reply = await navigation.run(async url => {
+        locator = url.split("/").pop()!;
+        throw new Error(sentinel);
+      }, () => other.vault.call(other.route, "request", desktop));
+      assert.ok(locator);
+      assert.equal(reply.error, "CREDENTIAL_UNAVAILABLE");
+    } finally { other.vault.close(); }
     const { authorizationId, approvalUrl } = await vault.call(route, "request", request);
     const original = route.forward;
     route.forward = async (m, p) => ({ ...((await original(m, p)) as object), extra: sentinel });
@@ -218,7 +238,7 @@ test("credential diagnostics reject extra receipt fields and redact all sinks", 
     }
     const all = JSON.stringify([logs, rows, events.replay(0)]);
     assert.match(all, /credential.cancel/);
-    for (const value of [authorizationId, approvalUrl, request.target, sentinel])
+    for (const value of [authorizationId, approvalUrl, request.target, sentinel, locator])
       assert.ok(!all.includes(String(value)));
   } finally {
     vault.close();
@@ -236,8 +256,8 @@ test("approval is private, revision-bound and terminal after deny, cancellation 
       const { authorizationId, approvalUrl } = await vault.call(route, "request", request);
       const locator = String(approvalUrl).split("/").pop();
       assert.equal(vault.review({ locator }, 2), undefined);
-      const old = vault.review({ locator }, 1)!;
-      const current = vault.review({ locator }, 1)!;
+      const old = readyReview(vault, locator);
+      const current = readyReview(vault, locator);
       const input = { locator, revision: current.revision, action: "deny" };
       assert.equal(await vault.decide({ ...input, revision: old.revision }, 1), undefined);
       assert.equal(await vault.decide(input, 2), undefined);
@@ -259,7 +279,7 @@ test("no early handle or repeated approval on a dropped acknowledgment", async (
   try {
     const { authorizationId, approvalUrl } = await vault.call(route, "request", request);
     const locator = String(approvalUrl).split("/").pop();
-    const { revision } = vault.review({ locator }, 1)!;
+    const { revision } = readyReview(vault, locator);
     const input = { locator, revision, action: "approve", payload: "aa".repeat(49) };
     let reject!: (error: Error) => void;
     const pending = new Promise<unknown>((_, fail) => {
@@ -284,7 +304,7 @@ test("a disabled or restarted coordinator cannot adopt a grant, even with unchan
   try {
     const { approvalUrl, authorizationId } = await vault.call(route, "request", request);
     const locator = String(approvalUrl).split("/").pop();
-    const { revision } = vault.review({ locator }, 1)!;
+    const { revision } = readyReview(vault, locator);
     assert.equal(
       (await vault.decide({ locator, revision, action: "approve", payload: "11".repeat(49) }, 1))?.state,
       "granted",
@@ -347,7 +367,7 @@ test("a rejected recipient and a deposit expiring in flight both trigger revocat
       if (stage === "prepare") assert.equal(reply.error, "CREDENTIAL_UNAVAILABLE");
       else {
         const locator = String(reply.approvalUrl).split("/").pop();
-        const { revision } = vault.review({ locator }, 1)!;
+        const { revision } = readyReview(vault, locator);
         const decision = await vault.decide({ locator, revision, action: "approve", payload: "11".repeat(49) }, 1);
         assert.equal(decision?.state, "unknown");
       }
@@ -365,7 +385,7 @@ test("a lost route before deposit is audited without sending or recording a seco
   try {
     const { approvalUrl } = await vault.call(route, "request", request);
     const locator = String(approvalUrl).split("/").pop();
-    const { revision } = vault.review({ locator }, 1)!;
+    const { revision } = readyReview(vault, locator);
     // The route passes the pending lookup, then expires at the send boundary.
     let checks = 0;
     route.current = () => ++checks === 1;
@@ -388,7 +408,7 @@ async function pendingDeposit(audit?: VaultAudit) {
   const { route, vault, forwarded } = fixture;
   const { authorizationId, approvalUrl } = await vault.call(route, "request", request);
   const locator = String(approvalUrl).split("/").pop();
-  const { revision, scope } = vault.review({ locator }, 1)!;
+  const { revision, scope } = readyReview(vault, locator);
   const original = route.forward;
   const deadline = scope.useUntil - 50000;
   function signal() {
@@ -463,7 +483,7 @@ test("invalid or inconclusive receipts and explicit errors cannot grant authorit
     try {
       const {authorizationId,approvalUrl} = await vault.call(route,"request",request);
       const locator=String(approvalUrl).split("/").pop();
-      const {revision,scope}=vault.review({locator},1)!;
+      const {revision,scope}=readyReview(vault, locator);
       const original=route.forward;
       route.forward=async (method,command)=>{
         const r=await original(method,command) as object;
@@ -540,7 +560,7 @@ test("credential observations retain operation outcome and private correlation",
       const {approvalUrl,authorizationId}=await vault.call(route,"request",request);
       const locator=String(approvalUrl).split("/").pop();
       const review=new VaultAudit(events);
-      const {revision}=vault.review({locator},1,review)!;
+      const {revision}=readyReview(vault, locator, review);
       review.record("review");
       await vault.decide({action:"approve",locator,revision,payload:"11".repeat(49)},1,new VaultAudit(events));
       const {handle}=await vault.call(route,"status",{authorizationId});
@@ -597,4 +617,69 @@ test("Vault sends use the Gateway logger and unsent steps cannot inherit a depos
   audit.record("revoke", "VAULT_NOT_SENT");
   assert.equal(JSON.parse(logs[0]).diagnosticId, audit.attempt.id);
   assert.deepEqual(events.replay(0).map(e => e.hopRef), ["b".repeat(32), undefined, undefined]);
+});
+
+test("elicited desktop approval rejects mismatched identity, early review, reuse and stale decisions", async t => {
+  const { vault, route, forwarded } = scenario(undefined, undefined, desktop, true);
+  t.after(() => vault.close());
+  const request = (r: CredentialRoute) => vault.call(r, "request", desktop);
+  const mismatch = { ...route, grant: { ...route.grant!, subject: 2 } };
+  const forbidden = await navigation.run(async () => true, () => request(mismatch));
+  assert.equal(forbidden.error, "CREDENTIAL_UNAVAILABLE");
+  assert.equal(forwarded.length, 0);
+  let locator = "";
+  const receipt = await navigation.run(async url => {
+    locator = url.split("/").pop()!;
+    assert.equal(vault.review({ locator }, 2), undefined);
+    assert.deepEqual(vault.review({ locator }, 1), { state: "awaiting_navigation" });
+    assert.equal(await vault.decide({ locator, revision: "ff".repeat(32), action: "deny" }, 1), undefined);
+    return true;
+  }, () => request(route));
+  assert.equal(receipt.state, "requested");
+  assert.equal(vault.review({ locator }, 2), undefined);
+  for (const mode of ["save", "reuse"]) assert.equal(vault.review({ locator, mode }, 1), undefined);
+  const first = readyReview(vault, locator);
+  const next = readyReview(vault, locator);
+  assert.equal(next.scope.mode, "once");
+  assert.equal(await vault.decide({ locator, revision: first.revision, action: "approve", payload: "11".repeat(49) }, 1), undefined);
+  assert.equal((await vault.decide({ locator, revision: next.revision, action: "deny" }, 1))!.state, "denied");
+  assert.equal((await vault.call(route, "status", { authorizationId: receipt.authorizationId })).state, "denied");
+  assert.ok(!forwarded.includes("credential.deposit"));
+});
+
+test("late navigation acceptance cannot win against cancellation, revocation or expiry", async () => {
+  for (const interrupt of ["cancel", "expire", "revoke"]) {
+    const { vault, route, forwarded, expire } = scenario(undefined, undefined, desktop, true);
+    try {
+      let authorizationId: string | undefined;
+      const forward = route.forward;
+      route.forward = (m, p) => {
+        authorizationId = credentialCommand(m).parse(p).scope.authorizationId;
+        return forward(m, p);
+      };
+      let locator = "";
+      const reply = await navigation.run(async url => {
+        locator = url.split("/").pop()!;
+        if (interrupt === "cancel") await vault.call(route, "cancel", { authorizationId });
+        if (interrupt === "expire") expire();
+        if (interrupt === "revoke") route.grant!.active = () => false;
+        return true;
+      }, () => vault.call(route, "request", desktop));
+      assert.equal(reply.error, "CREDENTIAL_UNAVAILABLE");
+      assert.equal(vault.review({ locator }, 1), undefined);
+      assert.deepEqual(forwarded, ["credential.prepare", "credential.prepare", "credential.revoke"]);
+    } finally { vault.close(); }
+  }
+});
+
+test("invalid console destinations never reach the navigation channel", async () => {
+  for (const origin of ["http://example.test", "https://user@example.test", "https://example.test/path", "https://example.test?query"]) {
+    const { vault, route } = scenario(undefined, undefined, desktop, true, origin);
+    let prompted = false;
+    try {
+      const reply = await navigation.run(async () => { prompted = true; return true; }, () => vault.call(route, "request", desktop));
+      assert.deepEqual(reply, { error: "CREDENTIAL_UNAVAILABLE" });
+      assert.equal(prompted, false);
+    } finally { vault.close(); }
+  }
 });

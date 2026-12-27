@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -140,9 +141,40 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
     assert.ok(address && typeof address === "object");
     base = `http://127.0.0.1:${address.port}`;
   };
-  return { get base() { return base; }, get gateway() { return gateway; }, restart, recoveryCode, consoleCall, form, register, approve, grant, engine, ownerStatus, waitFor, mcp, advance: (ms: number) => { now += ms; },
+  return { directory, get base() { return base; }, get gateway() { return gateway; }, restart, recoveryCode, consoleCall, form, register, approve, grant, engine, ownerStatus, waitFor, mcp, advance: (ms: number) => { now += ms; },
     close: async () => { for (const socket of sockets) socket.terminate(); await new Promise<void>(resolve => gateway.close(() => resolve())); rmSync(directory, { recursive: true, force: true }); } };
 }
+
+test("OAuth binds fresh consent and refresh to the verified account without inferring legacy identities", async () => {
+  const f = await fixture({ totp: false });
+  const db = new DatabaseSync(join(f.directory, "reach.db"));
+  try {
+    const app = await f.register();
+    const client_id = app.client_id;
+    const tokens = await f.grant(client_id);
+    const rows = () => db.prepare("SELECT DISTINCT family,subject_id FROM oauth_tokens WHERE used_at IS NULL").all();
+    const family = rows()[0].family;
+    assert.equal(rows()[0].subject_id, 1);
+    const refresh = async (refresh_token: string) => {
+      const result = await f.form("/oauth/token", { grant_type: "refresh_token", client_id, refresh_token });
+      assert.equal(result.status, 200);
+      return await result.json() as Record<string, string>;
+    };
+    const next = await refresh(tokens.refresh_token);
+    assert.deepEqual(rows().map(r => ({ ...r })), [{ family, subject_id: 1 }]);
+    for (const response of [tokens, next])
+      assert.deepEqual(Object.keys(response).sort(), ["access_token", "expires_in", "refresh_token", "scope", "token_type"]);
+    db.exec("UPDATE oauth_tokens SET subject_id=NULL");
+    const legacy = await refresh(next.refresh_token);
+    assert.equal(rows()[0].subject_id, null);
+    assert.equal((await (await f.mcp(legacy.access_token)).tool("list_devices")).status, 200);
+
+    db.prepare(`INSERT INTO credential_assignments(principal_id,engine_id,consumer_id,operation,target,revision,key_id,approver_id)
+      VALUES (?, 'engine-a','desktop','unlock','lab','fixture','fixture',1)`).run("oauth:" + client_id);
+    await f.grant(client_id);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM credential_assignments").get()!.n, 0);
+  } finally { db.close(); await f.close(); }
+});
 
 test("ChatGPT-style OAuth flow discovers, registers, approves and calls MCP with rotating tokens", async () => {
   const f = await fixture();
