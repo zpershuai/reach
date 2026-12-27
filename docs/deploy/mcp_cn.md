@@ -294,6 +294,8 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 - `app` 表示客户端声明了 `extensions["io.modelcontextprotocol/ui"].mimeTypes` 包含 `text/html;profile=mcp-app`。卡片只打开受信控制台的固定路径 `/console/approvals`。若未显示，请手动打开同一列表。
 - `elicitation` 表示客户端接受了 URL 导航。拒绝或超时后不能自动重试。
-- `console` 表示请用户进入 Reach 控制台的「待审批」，核对设备、目标和客户端，再批准或拒绝。Agent 不得索取链接或密码。
+- `console` 时，Agent 必须把 `approvalsUrl` 原样展示为可点击的「待审批」链接，并说明截止时间。只接受配置的 HTTPS 控制台固定路径 `/console/approvals`，不得附加凭据、申请编号、查询参数或片段。请用户在页面核对目标，再批准或拒绝。
+
+等待期间 Gateway 自动续租，最长 30 分钟。原会话中返回的 `state=expired` 表示授权到期，`SESSION_EXPIRED` 表示 Engine 会话租约或空闲时间到期。两种情况都应停止等待，不能自动重发。
 
 导航选择默认限时 25 秒。打开页面不会授予权限。提前打开时，页面会提示等待并自动查询，直到客户端确认或请求结束。访问令牌过期时，同一授权下有效且未使用的刷新令牌可保持待审批状态。再次调用前需刷新令牌，审批期限不变。仅指定管理员可批准一次使用且不保存。仅关闭网页仍保持待审批。轮询原请求，遇取消、到期、监视中断、手动解锁或目标变化时停止并撤销未使用的授权。状态为 granted 后再次核对原桌面仍锁定，最多调用一次。结果不明时只读复核。只有 consumed、outcome 为 success、retention 为 none 且独立确认原桌面已解锁并就绪后才报告成功。

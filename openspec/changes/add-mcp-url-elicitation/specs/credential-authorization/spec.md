@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Private request and status
-HTTP and bundled stdio MCP SHALL support requesting, checking, cancelling and invoking a credential authorization. Requests MUST identify a device, registered Consumer, operation and target. They MUST reject secret fields and caller-provided approval details. A pending request SHALL return an opaque ID, state and expiry without waiting for browser approval. Only non-desktop requests may return a private HTTPS approval URL. Desktop unlock requests MUST use link-free delivery.
+HTTP and bundled stdio MCP SHALL support requesting, checking, cancelling and invoking a credential authorization. Requests MUST identify a device, registered Consumer, operation and target. They MUST reject secret fields and caller-provided approval details. A pending request SHALL return an opaque ID, state and expiry without waiting for browser approval. Only non-desktop requests may return a private HTTPS approval URL. Desktop tool receipts MUST exclude private URLs and review locators.
 
 #### Scenario: Host has no private input surface
 - **WHEN** an authorized Skill requests login on a ready device
@@ -25,7 +25,7 @@ Reach SHALL record attributed request, decision, revocation and use outcomes usi
 - **THEN** tool content, structured results, metadata, errors, logs and exports contain neither the approval URL nor its locator, and client responses are never echoed
 
 ### Requirement: Automatic desktop approval delivery
-The Gateway MUST select a single approval interface for an assigned desktop unlock according to the initiating session's capabilities. Client labels, tool arguments and deployment mode strings MUST NOT select delivery. Desktop receipts MUST contain only authorizationId, state requested, expiresAt and approvalDelivery. Other operations keep their existing contracts.
+The Gateway MUST select a single approval interface for an assigned desktop unlock according to the initiating session's capabilities. Client labels, tool arguments and deployment mode strings MUST NOT select delivery. Desktop receipts MUST contain only authorizationId, state requested, expiresAt and approvalDelivery, plus approvalsUrl for console delivery only. Other operations keep their existing contracts.
 
 #### Scenario: MCP Apps with or without native prompts
 - **WHEN** an authorized HTTP client advertises the MCP Apps HTML MIME type
@@ -38,8 +38,20 @@ The Gateway MUST select a single approval interface for an assigned desktop unlo
 
 #### Scenario: Console inbox
 - **WHEN** an authorized client cannot display either interface
-- **THEN** delivery is console and the caller receives no private link
+- **THEN** delivery is console and the Agent SHALL display approvalsUrl as a clickable link to the configured HTTPS /console/approvals page without credentials, query, fragment or authorization parameters
 - **AND** only the designated recently authenticated administrator can list active inbox requests and review them, including requests presented by card
+
+### Requirement: Bounded desktop approval wait
+The Gateway SHALL automatically renew only the original authorized Engine session for a pending desktop unlock, without requiring polls. The deadline MUST be fixed at creation and MUST NOT exceed 30 minutes. The wait MUST NOT extend ordinary one-time use or other operations.
+
+#### Scenario: Waiting past the initial lease
+- **WHEN** the lease approaches expiry while the desktop request remains pending
+- **THEN** the Gateway renews within the original deadline and stops on cancellation, authority loss, ownership change or expiry
+
+#### Scenario: Approval or session expiry
+- **WHEN** a host checks a timed-out authorization with the original session still active
+- **THEN** status reports expired
+- **AND** an observed lease or idle timeout of the original Engine session returns SESSION_EXPIRED without opening a replacement or disclosing another owner's request
 
 ### Requirement: Same user and explicit one-time approval
 For all OAuth desktop requests the Gateway MUST verify that the originating single-user OAuth grant belongs to the designated approver and that the recently authenticated browser actor is that same admin. It MUST enforce the assigned device, target, Consumer revision, operation and original owner throughout. Only one-time approval is permitted.
@@ -63,7 +75,7 @@ For all OAuth desktop requests the Gateway MUST verify that the originating sing
 - **AND** denial yields denied, while closing the page alone keeps the request pending until cancellation or expiry
 
 ### Requirement: Desktop host observes the original request
-A compatible desktop host SHALL accept a URL-free receipt only for its original request and keep at most one live request per target. It MUST keep the original watch active, check status and reconfirm the exact locked target before a single invocation. It MUST NOT infer success from a prompt, browser action or grant.
+A compatible desktop host SHALL accept a receipt without private links only for its original request and keep at most one live request per target. It MUST keep the original watch active, check status and reconfirm the exact locked target before a single invocation. It MUST NOT infer success from a prompt, browser action or grant.
 
 #### Scenario: Original session restored
 - **WHEN** the matching unexpired request is granted and the original watch and lock checks remain valid

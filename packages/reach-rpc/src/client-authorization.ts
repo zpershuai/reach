@@ -303,8 +303,8 @@ export class ClientAuthorization {
               current,
               caller: { ...caller, principalId },
               lease: Date.parse(api.status().leaseExpiresAt ?? ""),
-              renewLease: () => {
-                if (!current() || api.renew(sessionId).statusCode !== 200 || !current()) return NaN;
+              renewLease: deadline => {
+                if (!current() || api.renew(sessionId, deadline).statusCode !== 200 || !current()) return NaN;
                 return Date.parse(api.status().leaseExpiresAt ?? "");
               },
               forward: (method, payload, deadline) => api.forwardCredential!(sessionId, method, payload, deadline),
@@ -324,6 +324,7 @@ export class ClientAuthorization {
         return false;
       },
       status: () => this.view(engineId, api, principalId),
+      expired: api.expired,
       open: (sessionId, caller) => sync(() => {
         requireVisible();
         const current = this.binding(engineId, api);

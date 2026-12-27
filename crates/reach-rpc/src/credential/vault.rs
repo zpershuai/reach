@@ -100,7 +100,12 @@ impl Vault {
         ))
     }
     fn prepare_timeout(&self, scope: &Binding) -> u64 {
-        Self::limit(self.desktop_test_engine.as_deref(), scope, 300_000)
+        if scope.consumer_id == "desktop" && scope.operation == "unlock" && scope.mode == "pending"
+        {
+            30 * 60 * 1000
+        } else {
+            300_000
+        }
     }
 
     pub fn new(authority: String) -> Self {
@@ -390,9 +395,19 @@ mod tests {
         c.scope.expires_at = start.ms + 1_800_001;
         assert!(vault.apply(request("prepare", &c), &reg, start).is_err());
         c.scope.expires_at -= 1;
-        assert!(Vault::default()
-            .apply(request("prepare", &c), &reg, start)
+        let mut normal = Vault::default();
+        let pending = normal.apply(request("prepare", &c), &reg, start).unwrap();
+        let mut once = c.clone();
+        once.scope.challenge = pending["challenge"].as_str().unwrap().into();
+        once.scope.mode = "once".into();
+        once.scope.use_until = once.scope.expires_at;
+        assert!(normal
+            .apply(request("deposit", &once), &reg, after(600_000))
             .is_err());
+        once.scope.use_until = start.ms + 655_000;
+        normal
+            .apply(request("deposit", &once), &reg, after(600_000))
+            .unwrap();
         let prep = vault.apply(request("prepare", &c), &reg, start).unwrap();
         c.scope.challenge = prep["challenge"].as_str().unwrap().into();
         c.scope.mode = "once".into();

@@ -41,6 +41,6 @@
 ## 7. Automatic cross-client approval
 
 - [x] 7.1 Retire per-client modes and keep ordinary protocol negotiation.
-- [x] 7.2 Add a standard MCP Apps card and an approver-only console inbox. Use link-free receipts for all desktop paths.
+- [x] 7.2 Add a standard MCP Apps card and an approver-only console inbox. Keep private links out of all desktop receipts.
 - [x] 7.3 Cover capability precedence, missing or malformed declarations, click-only navigation, console review and grant isolation with synthetic clients.
 - [ ] 7.4 Confirm rendering and prompts on real clients independently. Record only private observations.

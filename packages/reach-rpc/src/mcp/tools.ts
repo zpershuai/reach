@@ -89,10 +89,10 @@ export function staticDeviceScopedTools(): readonly Record<string, unknown>[] {
 export function credentialTools(withDevice: boolean) {
   const definitions = {
     request: [
-      "Request private approval for one registered operation. Desktop unlock is single-use. For approvalDelivery app use the card, for elicitation use the client prompt, for console direct the user to Reach Console → Approvals. Never request a link or secret. Keep watching and poll credential_status for the original request until granted, cancelled or expired. Never resubmit automatically. Only non-desktop operations may return a private approvalUrl.",
+      "Request private approval for one registered operation. Desktop unlock is single-use. For approvalDelivery app use the card, for elicitation use the client prompt, for console show approvalsUrl as a clickable Reach Approvals link exactly as returned, without adding any parameters. Include the deadline (at most 30 minutes). Never request a link or secret. Keep watching and poll credential_status for the original request until granted, cancelled or expired. Never resubmit automatically. Only non-desktop operations may return a private approvalUrl.",
       ["consumerId", "operation", "target"],
     ],
-    status: ["Check an owned authorization after approval or an uncertain result.", ["authorizationId"]],
+    status: ["Check an owned authorization after approval or an uncertain result. State expired means the authorization timed out. SESSION_EXPIRED means the Engine session timed out. Stop in either case. Never resubmit automatically.", ["authorizationId"]],
     cancel: ["Cancel an unclaimed request. A prior claim may already have completed.", ["authorizationId"]],
     invoke: [
       "Use one approved handle. Check status after timeout and never replay automatically.",

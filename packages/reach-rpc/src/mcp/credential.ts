@@ -23,10 +23,14 @@ const request = base.extend({
     .max(2048)
     .regex(/^https:\/\/[a-zA-Z0-9.\[\]:-]+\/console\/#vault\/[0-9a-f]{64}$/),
 });
-const desktopRequest = base.extend({
-  state: z.literal("requested"),
-  approvalDelivery: z.enum(["elicitation", "console"]),
-});
+const desktopRequest = z.union([
+  base.extend({ state: z.literal("requested"), approvalDelivery: z.literal("elicitation") }),
+  base.extend({
+    state: z.literal("requested"),
+    approvalDelivery: z.literal("console"),
+    approvalsUrl: z.string().max(2048).regex(/^https:\/\/[a-zA-Z0-9.\[\]:-]+\/console\/approvals$/),
+  }),
+]);
 const status = z.union([
   base.extend({
     state: z.enum([
@@ -64,7 +68,7 @@ export function credentialReply(action: Action, params: Record<string, unknown>,
     return toolError("CREDENTIAL_UNAVAILABLE");
   if (cardDevice && "approvalDelivery" in parsed.data && parsed.data.approvalDelivery === "console") {
     return {
-      ...toolText({ ...parsed.data, approvalDelivery: "app" }),
+      ...toolText({ authorizationId: parsed.data.authorizationId, state: parsed.data.state, expiresAt: parsed.data.expiresAt, approvalDelivery: "app" }),
       structuredContent: { approvalDelivery: "app", deviceId: cardDevice, expiresAt: parsed.data.expiresAt },
     };
   }

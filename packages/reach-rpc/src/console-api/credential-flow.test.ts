@@ -101,6 +101,60 @@ function readyReview(vault: CredentialCoordinator, locator: string | undefined, 
   return review;
 }
 
+test("ordinary desktop waits renew without polling and never move the approval deadline", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { route, vault, advance } = scenario(undefined, undefined, desktop, true);
+  t.after(() => vault.close());
+  const start = route.lease - 300000;
+  const deadline = start + 1800000;
+  let elapsed = 0;
+  const renewals: number[] = [];
+  route.caller.mcpSessionId = "original";
+  route.renewLease = limit => {
+    assert.equal(limit, deadline);
+    renewals.push(elapsed);
+    return Math.min(start + elapsed + 300000, limit);
+  };
+  const receipt = await vault.call(route, "request", desktop);
+  assert.equal(receipt.expiresAt, deadline);
+  assert.equal(receipt.approvalsUrl, "https://gateway.example.test/console/approvals");
+  assert.ok(vault.pendingDesktop(route.principalId, "original"));
+  assert.equal(vault.pendingDesktop(route.principalId, "other"), false);
+  for (let i = 0; i < 7; i++) {
+    elapsed += 240000;
+    advance(240000);
+    t.mock.timers.tick(1000);
+    assert.ok(route.lease > start + elapsed);
+  }
+  assert.equal(renewals.length, 8);
+  assert.equal(route.lease, deadline);
+  const [{ locator }] = vault.inbox(1);
+  assert.equal(readyReview(vault, locator).scope.useUntil, start + elapsed + 55000);
+  advance(120000);
+  assert.deepEqual(vault.inbox(1), []);
+  const status = await vault.call(route, "status", { authorizationId: receipt.authorizationId });
+  assert.equal(status.state, "expired");
+  assert.equal(renewals.length, 8);
+});
+
+test("desktop renewal stops on revoked authority, cancellation and renewal failure", async () => {
+  for (const stop of ["remove", "rotate", "cancel", "fail"]) {
+    const { route, vault, advance, remove, rotate } = scenario(undefined, undefined, desktop);
+    try {
+      let count = 0;
+      route.renewLease = () => ++count === 1 ? route.lease : NaN;
+      const { authorizationId } = await vault.call(route, "request", desktop);
+      if (stop === "remove") remove();
+      if (stop === "rotate") rotate();
+      if (stop === "cancel") await vault.call(route, "cancel", { authorizationId });
+      advance(250000);
+      assert.deepEqual(vault.inbox(1), []);
+      assert.equal(vault.pendingDesktop(route.principalId), false);
+      assert.equal(count, stop === "fail" ? 2 : 1);
+    } finally { vault.close(); }
+  }
+});
+
 test("desktop window accepts a delayed approval and one late invocation on the selected Engine", async () => {
   const { route, vault, forwarded, advance } = scenario(undefined, "engine-a", desktop);
   try {

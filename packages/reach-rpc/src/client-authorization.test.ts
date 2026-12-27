@@ -963,6 +963,29 @@ async function assignLogin(f: Awaited<ReturnType<typeof fixture>>) {
     keyId: createHash("sha256").update(Buffer.alloc(32, 17)).digest("hex"),
   });
 }
+test("an Engine lease timeout is visible only to the MCP session that owned it", async t => {
+  const f = await fixture({ vault: true });
+  t.after(() => f.close());
+  await assignLogin(f);
+  const client = await f.mcp(f.clients.reader.token);
+  const other = await f.mcp(f.clients.reader.token);
+  const deviceId = "engine-a";
+  await client.tool("credential_request", { deviceId, ...login });
+  const socket = await f.engine();
+  const reply = await client.tool("credential_request", { deviceId, ...login });
+  const { authorizationId } = JSON.parse((await reply.json() as any).result.content[0].text);
+  const { sessionId } = await f.status(f.clients.reader.token);
+  socket.send(JSON.stringify({ type: "session.closed", sessionId, reason: "lease_expired" }));
+  socket.close();
+  await f.waitFor(async () => (await f.status(owner)).status === "none");
+  const ref = { deviceId, authorizationId };
+  const expired = (await (await client.tool("credential_status", ref)).json() as any).result;
+  assert.equal(expired.content[0].text, "SESSION_EXPIRED");
+  assert.equal(expired._meta["reach/diagnostic"].stage, "session");
+  assert.match(await (await other.tool("credential_status", ref)).text(), /CREDENTIAL_NOT_FOUND/);
+  assert.equal((await f.status(owner)).status, "none");
+});
+
 test("desktop test keeps the original HTTP session through delayed approval", async t => {
   let simulated = Date.now();
   t.mock.method(Date, "now", () => simulated);
@@ -1485,6 +1508,7 @@ for (const [label, version, capabilities, delivery] of [
     const result = (await response.json() as any).result;
     const receipt = JSON.parse(result.content[0].text);
     assert.equal(receipt.approvalDelivery, delivery);
+    assert.equal(receipt.approvalsUrl, delivery === "console" ? "https://gateway.example.com/console/approvals" : undefined);
     assert.equal(receipt.approvalUrl, undefined);
     assert.deepEqual(result.structuredContent, ui ? {
       deviceId: unlockArgs.deviceId, expiresAt: receipt.expiresAt, approvalDelivery: "app",

@@ -110,8 +110,7 @@ export class RemoteMcpServer {
       if (!actionSchemas[action].safeParse(parameters).success) return toolError("INVALID_PARAMS");
       if (!api.credentials || (action === "request" && !api.credentials.allowed(parameters, this.caller)))
         return toolError("PERMISSION_DENIED");
-      if (action !== "request" && !this.clients.get(deviceId)?.owns(api.status().sessionId))
-        return toolError("CREDENTIAL_NOT_FOUND");
+      if (action !== "request" && !this.clients.has(deviceId)) return toolError("CREDENTIAL_NOT_FOUND");
     }
     if (method?.startsWith("skill.")) {
       const allowed = api.authorizeSkill?.(method, parameters, this.caller) ?? this.canMethod?.(method);
@@ -141,6 +140,7 @@ export class RemoteMcpServer {
       if (!client) { client = new InProcessGatewayClient(api, this.caller); this.clients.set(deviceId, client); }
       const observeCredential = action && action !== "request";
       const observing = observeCredential || method?.startsWith("process.") && method !== "process.run";
+      if (observing && client.expired()) return toolError("SESSION_EXPIRED");
       if (observing && !client.owns(api.status().sessionId))
         return toolError(observeCredential ? "CREDENTIAL_NOT_FOUND" : "PROCESS_NOT_FOUND: Owner session ended.");
       const status = observing ? await client.status() : await client.begin();

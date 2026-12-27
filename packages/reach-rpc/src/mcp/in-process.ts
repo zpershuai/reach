@@ -24,7 +24,8 @@ export interface EngineApi {
   authorizeSkill?(method: string, params: Record<string, unknown>, caller: CallerContext): boolean;
   status(): EngineStatus;
   open(sessionId: string, caller?: CallerContext): EngineResult;
-  renew(sessionId: string): EngineResult;
+  renew(sessionId: string, deadline?: number): EngineResult;
+  expired?(sessionId: string): boolean;
   close(sessionId: string): EngineResult;
   grant(sessionId: string, workspace: string, path: string, method: MutationMethod | readonly MutationMethod[], authority?: GrantAuthority): EngineResult;
   processGrant?(sessionId: string, scope: Record<string, unknown>, authority?: GrantAuthority): EngineResult;
@@ -127,6 +128,10 @@ export class InProcessGatewayClient implements GatewayClient {
       await delay(Math.min(10, Math.max(1, deadlineAt - Date.now())));
     }
     this.sessionId = undefined;
+  }
+
+  public expired(): boolean {
+    return !!this.sessionId && this.api.expired?.(this.sessionId) === true;
   }
 
   public owns(sessionId: string | undefined): boolean {

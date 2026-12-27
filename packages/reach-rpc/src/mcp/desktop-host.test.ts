@@ -58,7 +58,11 @@ function host() {
 
 test("desktop host accepts exactly one delivery field and never repeats a private invitation", () => {
   assert.equal(host().begin(legacy), undefined);
-  assert.ok(host().begin({ ...base, approvalDelivery: "console" }));
+  const inbox = { ...base, approvalDelivery: "console", approvalsUrl: "https://gateway.example.test/console/approvals" };
+  assert.ok(host().begin(inbox));
+  for (const approvalsUrl of [legacy.approvalUrl, inbox.approvalsUrl + "?id=" + id, inbox.approvalsUrl + "#secret",
+    "https://user:pass@gateway.example.test/console/approvals", "http://gateway.example.test/console/approvals"])
+    assert.equal(host().begin({ ...inbox, approvalsUrl }), undefined);
   const modern = host();
   for (const invalid of [base, { ...legacy, ...prompted }, { ...prompted, expiresAt: 1000 },
     { ...prompted, approvalDelivery: "other" }, { ...prompted, extra: true },
