@@ -138,7 +138,7 @@ MCP 的全部环境变量见 [mcp.md](mcp_cn.md)。
 
 桌面解锁申请从发起起最多等待 30 分钟。Gateway 在原会话租约剩余 60 秒时自动续租，最后一次续租以申请截止时间为限。查询不会延长申请期限。取消、撤销权限或失去原会话后停止续租。普通审批页的单次使用期限仍为打开审核后最多 55 秒。
 
-升级 Gateway 前先确认 Linux Vault 接受 30 分钟的桌面待审批请求。旧版 Vault 仅在指定设备启用 `REACH_DESKTOP_TEST_ENGINE` 时支持，建议更新 Vault。为监视进程配置足够的 `REACH_PROCESS_MAX_RUNTIME_MS` 和 `timeoutMs`，计入申请前的检查时间。常规部署无需延长设备的默认租约或空闲时间。
+使用 30 分钟审批前，先把 Engine 升级至 `0.6.2` 或更高版本，并确认 Linux Vault 接受 30 分钟的桌面待审批请求。旧版 Engine 会拒绝超过当前租约的桌面申请，导致 `CREDENTIAL_UNAVAILABLE`。旧版 Vault 仅在指定设备启用 `REACH_DESKTOP_TEST_ENGINE` 时支持，建议更新 Vault。为监视进程配置足够的 `REACH_PROCESS_MAX_RUNTIME_MS` 和 `timeoutMs`，计入申请前的检查时间。常规部署无需延长设备的默认租约或空闲时间。
 
 ## 域名与认证边界
 

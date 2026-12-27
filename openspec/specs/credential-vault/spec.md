@@ -6,6 +6,14 @@ Protect credentials on the destination device while enforcing one use per author
 
 ## Requirements
 
+### Requirement: Pending desktop review across renewals
+Engine and Vault SHALL allow a signed pending desktop unlock preparation for at most 30 minutes on the original live session. Only the pending review may span renewals. Credential deposit and invocation MUST remain bounded by the current session lease.
+
+#### Scenario: Prepare with a shorter session lease
+- **WHEN** a valid pending desktop unlock request has a thirty-minute review deadline and a five-minute session lease
+- **THEN** both preparation steps succeed without granting any credential use
+- **AND** an expired session, a longer review deadline or a use deadline beyond the current lease is rejected
+
 ### Requirement: Bound opaque deposit
 The Engine SHALL accept only authenticated, unexpired deposits bound to the authorization, requester, session, device, Consumer identity and revision, operation, target, retention choice and expiry. Gateway and Engine MUST handle encrypted payloads or restricted references without receiving decryption keys. The designated recipient MUST verify protected context before use.
 

@@ -148,7 +148,13 @@ pub(super) fn authorize_credential(
         } else {
             cmd.scope.use_until
         };
-        if until <= now.max(0) as u64 || until > lease.max(0) as u64 {
+        // A pending desktop review can span renewals. Deposit and use still require the live lease.
+        let now = now.max(0) as u64;
+        let limit = cmd
+            .scope
+            .desktop_wait_ms()
+            .map_or(lease.max(0) as u64, |wait| now + wait);
+        if until <= now || until > limit {
             return Err(ToolError::permission_denied());
         }
     }
