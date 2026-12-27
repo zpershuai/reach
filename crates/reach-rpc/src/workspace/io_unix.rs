@@ -285,11 +285,16 @@ pub(super) fn open_traversal_child(
     parent: &Descriptor,
     name: &str,
     directory: bool,
+    skipped: &mut bool,
 ) -> Result<Option<File>, FilesystemError> {
     use rustix::io::Errno;
     let file = match open_child_descriptor(parent, name, directory) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+        Err(Errno::ACCESS | Errno::PERM) => {
+            *skipped = true;
+            return Ok(None);
+        }
         Err(_) => return Err(denied()),
     };
     let meta = file.metadata().map_err(|_| denied())?;
@@ -304,6 +309,7 @@ pub(super) fn open_traversal_child(
     _parent: &Descriptor,
     _name: &str,
     _directory: bool,
+    _skipped: &mut bool,
 ) -> Result<Option<File>, FilesystemError> {
     Err(denied())
 }
@@ -357,6 +363,7 @@ pub(super) fn directory_entries(
     directory: &Descriptor,
     deadline: Option<Instant>,
     cancelled: Option<&Token>,
+    mut skipped: Option<&mut bool>,
 ) -> Result<Vec<(String, FsEntryType)>, FilesystemError> {
     use rustix::fs::{statat, AtFlags, Dir, FileType};
     let mut entries = Vec::new();
@@ -373,6 +380,13 @@ pub(super) fn directory_entries(
         let meta = match statat(directory, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(meta) => meta,
             Err(rustix::io::Errno::NOENT) => continue,
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+                let Some(flag) = skipped.as_deref_mut() else {
+                    return Err(denied());
+                };
+                *flag = true;
+                continue;
+            }
             Err(_) => return Err(denied()),
         };
         let entry_type = match FileType::from_raw_mode(meta.st_mode) {
@@ -392,6 +406,7 @@ pub(super) fn directory_entries(
     _directory: &Descriptor,
     _deadline: Option<Instant>,
     _cancelled: Option<&Token>,
+    _skipped: Option<&mut bool>,
 ) -> Result<Vec<(String, FsEntryType)>, FilesystemError> {
     Err(denied())
 }

@@ -4,7 +4,8 @@ import { EventEmitter, once } from "node:events";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { connect, type Socket } from "node:net";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -30,6 +31,20 @@ const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 test("Gateway WebSocket limit matches the shared serialized response budget", async () => {
   const limits = JSON.parse(await fs.readFile(join(repositoryRoot, "fixtures/rpc-limits.json"), "utf8")) as { maxSerializedResponseBytes: number };
   assert.equal(MAX_WEBSOCKET_TEXT_BYTES, limits.maxSerializedResponseBytes);
+});
+
+test("refusing an upgrade handles socket errors in both routing and Engine checks", () => {
+  const gateway = createGateway({ logger: () => {} });
+  try {
+    for (const url of ["/session?engineId=missing", "/session"]) {
+      const socket = new PassThrough();
+      const request = { method: "GET", url, headers: {}, socket } as unknown as IncomingMessage;
+      gateway.emit("upgrade", request, socket, Buffer.alloc(0));
+      assert.match(socket.read().toString(), /^HTTP\/1.1 401/);
+      socket.emit("error", new Error("connection closed"));
+      assert.ok(socket.destroyed);
+    }
+  } finally { gateway.close(); }
 });
 
 test("malformed HTTP targets and Engine JSON cannot terminate the Gateway process or another session", async () => {
@@ -590,6 +605,37 @@ test("only matching Pongs keep a ready socket alive and probes never reset appli
       assert.ok(pings >= 2);
     }, { ...limits, liveness: { intervalMs: 35, pongMs: 100 } });
   }
+});
+
+test("a slow response extends only the outstanding probe while bytes keep arriving", async () => {
+  await withGateway(async url => {
+    const { socket } = await openEngineSession(url, { autoPong: false });
+    const ping = once(socket, "ping");
+    const request = once(socket, "message");
+    const pending = fetch(url + "/session/rpc", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(rpcBody("slow", "fs.read", { workspace: "fixture", path: "a" })) });
+    await request;
+    const [token] = await ping;
+    const text = JSON.stringify({ type: "response", requestId: "slow", result: { content: "a".repeat(16384) } });
+    for (let i = 0; i < 4; i++) {
+      socket.send(text.slice(i * 4096, (i + 1) * 4096), { fin: false });
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    const nextPing = once(socket, "ping", { signal: AbortSignal.timeout(1500) });
+    socket.send(text.slice(16384), { fin: true });
+    socket.pong(token);
+    assert.equal((await pending).status, 200);
+    const [next] = await nextPing;
+    assert.notDeepEqual(token, next);
+    const closed = once(socket, "close", { signal: AbortSignal.timeout(1500) });
+    const nextRequest = once(socket, "message");
+    const stalled = fetch(url + "/session/rpc", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(rpcBody("stalled", "fs.read", { workspace: "fixture", path: "a" })) });
+    await nextRequest;
+    socket.send('{"type":"response",', { fin: false });
+    assert.equal((await stalled).status, 503);
+    await closed;
+  }, { liveness: { intervalMs: 100, pongMs: 200 } });
 });
 
 test("readiness refresh and a stale Pong cannot extend a probe or reuse its session", async () => {

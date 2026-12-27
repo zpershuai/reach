@@ -357,11 +357,74 @@ impl HeartbeatTransport for LocalHttpHeartbeatTransport {
     }
 }
 
+// Count actual TCP writes below TLS. A successful WebSocket send can still
+// leave an entire response waiting in the kernel ahead of the next Ping.
+#[derive(Debug)]
+struct SessionStream {
+    tcp: TcpStream,
+    written: u64,
+}
+
+impl Read for SessionStream {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.read(bytes)
+    }
+}
+
+impl Write for SessionStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.tcp.write(bytes)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+impl SessionStream {
+    fn new(tcp: TcpStream) -> Self {
+        Self { tcp, written: 0 }
+    }
+
+    // If queue inspection is unavailable, only count successful TCP writes.
+    fn drained(&self) -> u64 {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.tcp.as_raw_fd();
+            let mut queued: libc::c_int = 0;
+            // SAFETY: the socket is borrowed for the call and the kernel writes
+            // one int into the live output variable on both platforms.
+            #[cfg(target_os = "linux")]
+            let result = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut queued) };
+            #[cfg(target_os = "macos")]
+            let result = unsafe {
+                let mut len = std::mem::size_of_val(&queued) as libc::socklen_t;
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_NWRITE,
+                    (&mut queued as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            if result == 0 {
+                return self.written.saturating_sub(queued.max(0) as u64);
+            }
+        }
+        self.written
+    }
+}
+
+type SessionSocket = WebSocket<tungstenite::stream::MaybeTlsStream<SessionStream>>;
+
 /// Concrete session transport backed by a tungstenite WebSocket. The socket is
 /// switched to non-blocking reads so the Runtime can also honor its lease, idle,
 /// and rotation deadlines while no message is pending.
 pub struct LocalWebSocketSessionTransport {
-    socket: WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    socket: SessionSocket,
     probe: SessionProbe,
     pending_flush: Option<&'static str>,
 }
@@ -373,6 +436,8 @@ struct SessionProbe {
     next: Instant,
     sequence: u64,
     deadline: Option<Instant>,
+    // Present only when the probe was queued behind earlier writes.
+    draining: Option<u64>,
 }
 
 impl SessionProbe {
@@ -381,7 +446,18 @@ impl SessionProbe {
             next: now + PROBE_INTERVAL,
             sequence: 0,
             deadline: None,
+            draining: None,
         }
+    }
+
+    fn progress(&mut self, now: Instant, drained: u64, backlog: bool) {
+        let (Some(previous), Some(deadline)) = (self.draining, self.deadline) else {
+            return;
+        };
+        if now < deadline && drained > previous {
+            self.deadline = Some(now + PONG_TIMEOUT);
+        }
+        self.draining = backlog.then_some(drained);
     }
 
     fn poll(
@@ -406,12 +482,13 @@ impl SessionProbe {
         if self.deadline.is_some_and(|limit| now < limit) && payload == self.sequence.to_be_bytes()
         {
             self.deadline = None;
+            self.draining = None;
         }
     }
 }
 
 // Tungstenite buffers the frame on WouldBlock. Retry only the flush, never the frame.
-fn control_write(
+fn buffered_write(
     result: tungstenite::Result<()>,
     code: &'static str,
 ) -> Result<Option<&'static str>, String> {
@@ -425,28 +502,35 @@ fn control_write(
 }
 
 impl LocalWebSocketSessionTransport {
-    fn set_nonblocking(
-        socket: &WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-        enabled: bool,
-    ) -> Result<(), String> {
-        let stream = match socket.get_ref() {
-            tungstenite::stream::MaybeTlsStream::Plain(stream) => stream,
-            tungstenite::stream::MaybeTlsStream::Rustls(stream) => &stream.sock,
-            _ => return Err("unsupported TLS backend".into()),
-        };
-        stream
-            .set_nonblocking(enabled)
-            .map_err(|_| "failed to set session socket non-blocking".to_owned())
+    fn stream(socket: &SessionSocket) -> Result<&SessionStream, String> {
+        match socket.get_ref() {
+            tungstenite::stream::MaybeTlsStream::Plain(stream) => Ok(stream),
+            tungstenite::stream::MaybeTlsStream::Rustls(stream) => Ok(&stream.sock),
+            _ => Err("unsupported TLS backend".into()),
+        }
     }
 }
 
 impl SessionTransport for LocalWebSocketSessionTransport {
     fn recv(&mut self) -> Result<SessionIncoming, String> {
         if let Some(code) = self.pending_flush {
-            self.pending_flush = control_write(self.socket.flush(), code)?;
+            self.pending_flush = buffered_write(self.socket.flush(), code)?;
         }
-        self.probe.poll(Instant::now(), |ping| {
-            self.pending_flush = control_write(self.socket.send(ping), "SESSION_PING_FAILED")?;
+        let now = Instant::now();
+        if self.probe.draining.is_some()
+            || (self.probe.deadline.is_none() && now >= self.probe.next)
+        {
+            let stream = Self::stream(&self.socket)?;
+            let drained = stream.drained();
+            let backlog = self.pending_flush.is_some() || drained < stream.written;
+            if self.probe.deadline.is_none() {
+                self.probe.draining = backlog.then_some(drained);
+            } else {
+                self.probe.progress(now, drained, backlog);
+            }
+        }
+        self.probe.poll(now, |ping| {
+            self.pending_flush = buffered_write(self.socket.send(ping), "SESSION_PING_FAILED")?;
             Ok(())
         })?;
         // Drain adjacent Pongs without sleeping, but yield to lease checks even under a flood.
@@ -478,13 +562,15 @@ impl SessionTransport for LocalWebSocketSessionTransport {
     }
 
     fn send(&mut self, text: &str) -> Result<(), String> {
-        self.socket
-            .send(Message::Text(text.into()))
-            .map_err(|_| "SESSION_SEND_FAILED".to_owned())
+        self.pending_flush = buffered_write(
+            self.socket.send(Message::Text(text.into())),
+            "SESSION_SEND_FAILED",
+        )?;
+        Ok(())
     }
 
     fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
-        self.pending_flush = control_write(
+        self.pending_flush = buffered_write(
             self.socket.send(Message::Pong(payload.to_vec().into())),
             "SESSION_PONG_FAILED",
         )?;
@@ -543,14 +629,18 @@ fn connect_session(
     let request = session_url
         .into_client_request()
         .map_err(|_| "invalid session URL".to_owned())?;
-    let (socket, response) = tungstenite::client_tls_with_config(request, stream, None, connector)
-        .map_err(|_| "session upgrade failed".to_owned())?;
+    let (socket, response) =
+        tungstenite::client_tls_with_config(request, SessionStream::new(stream), None, connector)
+            .map_err(|_| "session upgrade failed".to_owned())?;
     // A successful WebSocket upgrade is HTTP 101 Switching Protocols, not
     // a 2xx response.
     if response.status().as_u16() != 101 {
         return Err(format!("session upgrade rejected: {}", response.status()));
     }
-    LocalWebSocketSessionTransport::set_nonblocking(&socket, true)?;
+    LocalWebSocketSessionTransport::stream(&socket)?
+        .tcp
+        .set_nonblocking(true)
+        .map_err(|_| "failed to set session socket non-blocking".to_owned())?;
     Ok(Box::new(LocalWebSocketSessionTransport {
         socket,
         probe: SessionProbe::new(Instant::now()),
@@ -586,14 +676,82 @@ mod tests {
     }
 
     #[test]
+    fn a_backlogged_probe_needs_real_write_progress_and_a_matching_pong() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut probe = SessionProbe::new(start);
+        probe.draining = Some(0);
+        probe.poll(at(15), |_| Ok(())).unwrap();
+        probe.progress(at(23), 4096, true);
+        probe.poll(at(26), |_| panic!()).unwrap();
+        probe.progress(at(30), 8192, false);
+        probe.progress(at(35), 12288, false); // Later writes cannot mask a missing Pong.
+        probe.pong(at(36), b"other");
+        assert!(probe.poll(at(40), |_| panic!()).is_err());
+
+        let mut stalled = SessionProbe::new(start);
+        stalled.draining = Some(50);
+        stalled.poll(at(15), |_| Ok(())).unwrap();
+        stalled.progress(at(23), 50, true);
+        assert!(stalled.poll(at(25), |_| panic!()).is_err());
+    }
+
+    #[test]
     fn control_frames_retry_only_transient_flush_failures() {
         use std::io::ErrorKind;
         let code = "SESSION_PING_FAILED";
         let blocked = tungstenite::Error::Io(ErrorKind::WouldBlock.into());
         let closed = tungstenite::Error::Io(ErrorKind::BrokenPipe.into());
-        assert_eq!(control_write(Err(blocked), code).unwrap(), Some(code));
-        assert_eq!(control_write(Ok(()), code).unwrap(), None);
-        assert_eq!(control_write(Err(closed), code).unwrap_err(), code);
+        assert_eq!(buffered_write(Err(blocked), code).unwrap(), Some(code));
+        assert_eq!(buffered_write(Ok(()), code).unwrap(), None);
+        assert_eq!(buffered_write(Err(closed), code).unwrap_err(), code);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn slow_reader_gets_the_buffered_reply_once_then_the_next_frame() {
+        use tungstenite::protocol::Role;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&stream, 8192).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut engine = LocalWebSocketSessionTransport {
+            socket: WebSocket::from_raw_socket(
+                tungstenite::stream::MaybeTlsStream::Plain(SessionStream::new(stream)),
+                Role::Client,
+                None,
+            ),
+            probe: SessionProbe::new(Instant::now()),
+            pending_flush: None,
+        };
+        let reply = "x".repeat(1024 * 1024);
+        engine.send(&reply).unwrap();
+        assert_eq!(engine.pending_flush, Some("SESSION_SEND_FAILED"));
+        engine.probe.next = Instant::now();
+        engine.recv().unwrap();
+        assert!(engine.probe.draining.is_some());
+        let initial_deadline = engine.probe.deadline.unwrap();
+        let (sent, next) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut server = WebSocket::from_raw_socket(peer, Role::Server, None);
+            assert_eq!(server.read().unwrap(), Message::Text(reply.into()));
+            // Delay the automatic Pong until after we check the deadline.
+            next.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(server.read().unwrap(), Message::Ping(_)));
+            assert_eq!(server.read().unwrap(), Message::Text("next".into()));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.pending_flush.is_some() || engine.probe.draining.is_some() {
+            assert!(Instant::now() < deadline);
+            engine.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(engine.probe.deadline.unwrap() > initial_deadline);
+        engine.send("next").unwrap();
+        sent.send(()).unwrap();
+        reader.join().unwrap();
     }
 
     #[test]
@@ -608,7 +766,7 @@ mod tests {
         let mut server = WebSocket::from_raw_socket(peer, Role::Server, None);
         let mut engine = LocalWebSocketSessionTransport {
             socket: WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(stream),
+                tungstenite::stream::MaybeTlsStream::Plain(SessionStream::new(stream)),
                 Role::Client,
                 None,
             ),

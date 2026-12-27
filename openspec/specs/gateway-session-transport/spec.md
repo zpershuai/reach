@@ -157,7 +157,12 @@ Engine responses MUST fit the shared 1 MiB serialized WebSocket budget, counting
 - **THEN** a bounded error is returned and subsequent RPCs on that session and another Engine session succeed
 
 ### Requirement: Bounded WebSocket failure detection
-The Gateway SHALL probe ready Engine WebSockets with standard Ping frames at least every 15 seconds by default. Only a matching Pong on the same socket within 10 seconds SHALL satisfy the outstanding probe. Probes MUST NOT renew a lease, reset application idle time or acknowledge an RPC.
+The Gateway SHALL probe ready Engine WebSockets with standard Ping frames at least every 15 seconds by default. Only a matching Pong on the same socket SHALL satisfy the outstanding probe. The 10-second deadline SHALL restart on progress receiving an outstanding RPC reply. Probes MUST NOT renew a lease, reset application idle time or acknowledge an RPC.
+
+#### Scenario: Engine reply delays a Pong
+- **WHEN** an outstanding RPC response continues to arrive in chunks while the Gateway awaits a Pong
+- **THEN** each chunk MAY extend the Pong deadline without changing the RPC or close deadlines
+- **AND** a stalled transfer, a readiness refresh or an unrelated Pong MUST NOT keep the probe alive
 
 #### Scenario: Unresponsive peer with no close frame
 - **WHEN** a probe fails to send or the matching Pong deadline passes

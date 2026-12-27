@@ -106,6 +106,17 @@ The system SHALL provide `fs.glob` and `fs.grep`, both rooted at `path` defaulti
 - **WHEN** a glob uses the default gitignore behavior in a workspace with ignored files
 - **THEN** ignored files are excluded from its returned file results
 
+#### Scenario: Search a project with an allowlist
+- **WHEN** the search root contains a `.gitignore` with `/*` followed by `!/src/`
+- **THEN** `fs.grep` and default `fs.glob` SHALL search `src/` and skip other root entries before charging the search budget
+- **AND** the last matching rule wins, including `!` rules. A trailing slash matches only directories. Excluded directories are pruned, so each excluded parent must be explicitly re-included.
+- **AND** both searches SHALL skip `.git` regardless of negation. Only the search root's ignore file is applied. With `respectGitignore: false`, `fs.glob` bypasses both filters.
+
+#### Scenario: Search encounters an unreadable child or oversized ignore rules
+- **WHEN** a descendant cannot be opened because access is denied
+- **THEN** search SHALL skip it, continue with readable siblings and mark the result truncated, including on the last page
+- **AND** an ignore file over 8 MiB or beyond the matcher compilation limit SHALL report `GITIGNORE_TOO_LARGE`
+
 #### Scenario: Bound grep work and output
 - **WHEN** grep encounters more searchable data or matching lines than its configured limits permit
 - **THEN** it returns only bounded matches and indicates that its result is truncated
@@ -156,9 +167,10 @@ The system SHALL bind pagination cursors to the active session, method, and comp
 - **AND** Nested `tool.call` (a `tool.call` whose `name` is itself `tool.call`) MUST be rejected with `INVALID_PARAMS` and MUST NOT dispatch a filesystem operation.
 - **AND** When a session ends for any reason, including abnormal disconnect or send failure, the system MUST clear all cursors belonging to that session so a later session cannot resume them.
 
-#### Scenario: Reject an excess cursor
-- **WHEN** a session attempts to create a 33rd live filesystem cursor
-- **THEN** the operation fails without creating that cursor
+#### Scenario: Replace the oldest unfinished query
+- **WHEN** a new query requires a cursor and the session has 32 live filesystem cursors
+- **THEN** the Engine SHALL evict the earliest created snapshot and return the new cursor. Resuming the evicted cursor MUST return `INVALID_CURSOR`.
+- **AND** resuming an existing query or serving a single-page result SHALL NOT evict another snapshot
 
 #### Scenario: Reject an oversized file operation
 - **WHEN** a read, write, or edit addresses a file exceeding 8 MiB
@@ -189,7 +201,7 @@ The Rust Engine MUST inspect and traverse workspace paths through no-follow dire
 - **AND** The 8 MiB bound MUST be enforced during reads even when files grow after metadata inspection.
 - **AND** Directory enumeration MUST retain at most 10,000 entries per directory and recursion MUST be bounded to 128 directory levels, failing as `DIRECTORY_TOO_LARGE` or `DIRECTORY_TOO_DEEP`.
 - **AND** Platforms lacking descriptor-relative primitives MUST fail closed.
-- **AND** Completed pagination snapshots, including the TypeScript test reference, MUST be deleted and exhausted cursors MUST be invalid.
+- **AND** Completed pagination snapshots MUST be deleted and exhausted cursors MUST be invalid.
 
 #### Scenario: Directory is swapped during inspection
 - **WHEN** a validated directory's path is replaced with a symbolic link to an outside directory
@@ -235,7 +247,7 @@ On Unix, atomic edit and overwrite MUST retain the verified original regular fil
 - **THEN** its access/execution bits are retained and stale revisions still reject without mutation
 
 ### Requirement: Recursive glob tokens have consistent semantics
-Rust and TypeScript MUST parse glob tokens without rewriting generated regex. A star matches zero or more non-slash characters, a question mark one Unicode non-slash character, double-star any characters including slash, and double-star-slash zero or more directory levels. Other characters MUST be literal and the entire path MUST match. Both implementations MUST satisfy independent fixtures/glob-patterns.json expectations.
+The Rust Engine MUST parse glob tokens without rewriting generated regex. A star matches zero or more non-slash characters, a question mark one Unicode non-slash character, double-star any characters including slash, and double-star-slash zero or more directory levels. Other characters MUST be literal and the entire path MUST match. Engine filesystem tests MUST satisfy the independent `fixtures/glob-patterns.json` expectations.
 
 #### Scenario: Recursive and literal patterns
 - **WHEN** src/**, nested double-star patterns or regex-special literal filenames are queried

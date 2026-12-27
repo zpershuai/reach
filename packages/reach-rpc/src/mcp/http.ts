@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { navigation, UrlExchange } from "./elicitation.js";
 import { Attempt, currentAttempt, httpFailure } from "./rpc-diagnostics.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -9,10 +11,17 @@ import type { ClientAuthorization } from "../client-authorization.js";
 import { GatewayHttpError } from "./gateway.js";
 import { ConfigurationError } from "../diagnostics.js";
 
-const VERSIONS = ["2025-03-26", "2025-06-18"];
+const VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"];
+
+export function supportsUrl(version: string, capabilities: object): boolean {
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  return version === "2025-11-25" && object(capabilities) &&
+    object(capabilities.elicitation) && object(capabilities.elicitation.url);
+}
 const MAX_BODY = 64 * 1024;
 
 export interface McpHttpOptions {
+  requiredDesktop?: (principal: string) => boolean;
   pendingDesktop?: (principal: string) => boolean;
   desktopIdleMs?: number;
   authorization?: ClientAuthorization;
@@ -34,8 +43,9 @@ interface HttpSession {
   pool?: OwnerPool;
   retireReason?: "delete" | "idle" | "shutdown" | "console";
   version: string;
+  urlCapable: boolean;
   server: RemoteMcpServer;
-  messages: Record<string, unknown>[];
+  pending?: UrlExchange;
   tail: Promise<unknown>;
   queued: number;
   reading: number;
@@ -80,7 +90,7 @@ function rpcError(code: number, message: string): Record<string, unknown> {
 function isRequest(value: unknown): value is Record<string, unknown> & { method: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const request = value as Record<string, unknown>;
-  return request.jsonrpc === "2.0" && typeof request.method === "string"
+  return request.jsonrpc === "2.0" && typeof request.method === "string" && !("error" in request || "result" in request)
     && (request.id === undefined || typeof request.id === "string" || typeof request.id === "number")
     && (request.params === undefined || (typeof request.params === "object" && request.params !== null && !Array.isArray(request.params)));
 }
@@ -146,6 +156,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   clients(): Array<{ label: string; activeSessions: number }>;
   notifyToolsChanged(): void;
 } {
+  const output = new AsyncLocalStorage<Record<string, unknown>[]>();
   const idleMs = options.sessionIdleMs ?? 300_000;
   const budgetMs = options.responseTimeoutMs ?? 25_000;
   const maxSessions = options.maxSessions ?? 128;
@@ -160,6 +171,19 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   };
   const sessions = new Map<string, HttpSession>();
   const retired = new Set<HttpSession>();
+  const fixedLimit = Math.max(1, Math.floor(maxSessions / 2));
+
+  // Fixed credentials own independent Engine sessions, so evicting them could stop a running task.
+  function checkFixedLimit(principal: string): void {
+    let count = 0;
+    for (const group of [sessions.values(), retired]) {
+      for (const session of group) {
+        if (session.principal === principal && ++count >= fixedLimit) {
+          throw new HttpError(503, "MCP session limit reached for this client");
+        }
+      }
+    }
+  }
   const pools = new Map<string, OwnerPool>();
   let stopped = false;
 
@@ -223,10 +247,30 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   function retire(session: HttpSession, deadline = Date.now() + budgetMs, reason: "delete" | "idle" | "shutdown" | "console" = "idle"): Promise<void> {
     if (sessions.has(session.id)) options.events?.emit("client.disconnected", { caller: session.server.caller, reason });
     sessions.delete(session.id);
+    session.pending?.cancel();
     session.notifications.close();
     session.retireReason ??= reason;
     retired.add(session);
     return scheduleCleanup(session, deadline);
+  }
+
+  // Only pooled OAuth transports can be recycled without closing Engine sessions.
+  // Prefer this client's oldest idle transport. A new principal may also take a
+  // spare slot from a pool with multiple sessions, never another client's last one.
+  function idleTransport(principal: string): HttpSession | undefined {
+    let own: HttpSession | undefined;
+    let spare: HttpSession | undefined;
+    // pool.sessions includes retired transports awaiting cleanup.
+    const live = new Map<string, number>();
+    for (const { principal: id } of sessions.values()) live.set(id, (live.get(id) ?? 0) + 1);
+    for (const session of sessions.values()) {
+      if (!session.pool || session.queued || session.reading || session.pending || session.notifications.attached
+        || options.pendingDesktop?.(session.principal)) continue;
+      if (session.principal === principal) {
+        if (!own || session.lastUsed < own.lastUsed) own = session;
+      } else if (!live.has(principal) && live.get(session.principal)! > 1 && (!spare || session.lastUsed < spare.lastUsed)) spare = session;
+    }
+    return own ?? spare;
   }
 
   function requireActive(session: HttpSession): void {
@@ -253,6 +297,8 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
     let completed = 0;
     const deadline = Date.now() + budgetMs;
     let readingSession: HttpSession | undefined;
+    let reserved = false;
+    let stream: UrlExchange | undefined;
 
     function releaseReadPin(): void {
       if (!readingSession) return;
@@ -311,7 +357,9 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
       const accepted = accept.split(",").map((value) => value.split(";")[0].trim());
       if (!accepted.includes("application/json") || !accepted.includes("text/event-stream")) throw new HttpError(406, "Accept must include application/json and text/event-stream");
       if (session) {
-        if (session.reading + session.queued >= maxQueue) throw new HttpError(429, "MCP session queue is full");
+        const load = session.reading + session.queued;
+        reserved = load >= maxQueue;
+        if (reserved && (!session.pending || load > maxQueue)) throw new HttpError(429, "MCP session queue is full");
         session.reading++;
         readingSession = session;
       }
@@ -322,6 +370,26 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
       // with this synchronous handoff. releaseReadPin also refreshes lastUsed.
       releaseReadPin();
       const batch = Array.isArray(body);
+      // Control traffic must not queue behind the call waiting for this client.
+      if (session?.pending && !batch && body && typeof body === "object") {
+        if (verified && !options.authorization!.valid(verified)) throw new HttpError(401, "Unauthorized");
+        if (!("method" in body)) {
+          if (!session.pending.reply(body, verified?.grant)) throw new HttpError(400, "Invalid response");
+          return json(response, 202);
+        }
+        if (body.method === "ping" || body.method === "notifications/cancelled") {
+          if (!isRequest(body) || (body.method === "ping") !== (body.id !== undefined))
+            throw new HttpError(400, "Invalid control message");
+          if (body.method === "ping") return json(response, 200, { jsonrpc: "2.0", id: body.id, result: {} });
+          const params = body.params as { requestId?: unknown; reason?: unknown } | undefined;
+          if ((typeof params?.requestId !== "number" && typeof params?.requestId !== "string") ||
+              (params.reason !== undefined && typeof params.reason !== "string"))
+            throw new HttpError(400, "Invalid cancellation");
+          session.pending.cancelCall(params.requestId, verified?.grant);
+          return json(response, 202);
+        }
+      }
+      if (reserved) throw new HttpError(429, "MCP session queue is full");
       const messages: unknown[] = batch ? body : [body];
       if (!messages.length || messages.length > 64 || !messages.every(isRequest)) { json(response, 400, rpcError(-32600, "Invalid Request")); return; }
       const requests = messages as Array<Record<string, unknown> & { method: string }>;
@@ -336,15 +404,27 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
         const client = params?.clientInfo as Record<string, unknown> | undefined;
         if (typeof params?.protocolVersion !== "string" || !params.capabilities || typeof params.capabilities !== "object" || Array.isArray(params.capabilities)
           || !client || typeof client.name !== "string" || typeof client.version !== "string") throw new HttpError(400, "Invalid initialize parameters");
-        if (sessions.size + retired.size >= maxSessions) throw new HttpError(503, "MCP session limit reached");
-        const negotiated = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS.at(-1)!;
-        const output: Record<string, unknown>[] = [];
+        const fixed = controller || verified?.kind === "delegated";
+        if (fixed) checkFixedLimit(principal);
+        if (sessions.size + retired.size >= maxSessions) {
+          if (verified && !options.authorization!.valid(verified)) throw new HttpError(401, "Unauthorized");
+          const idle = idleTransport(principal);
+          if (idle) {
+            await bounded(retire(idle, deadline), deadline);
+            if (fixed) checkFixedLimit(principal);
+          }
+          if (stopped || sessions.size + retired.size >= maxSessions) throw new HttpError(503, "MCP session limit reached");
+        }
+        // Dedicated desktop principals offer only the latest session-based revision.
+        // The client must accept that version before URL capability can be used.
+        const required = !!oauthClient && options.requiredDesktop?.(principal);
+        const negotiated = !required && VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS.at(-1)!;
         const id = randomUUID();
         const clientLabel = `${client.name} ${client.version}`.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64).trim() || "MCP client";
         const pool = oauthClient ? attachPool(principal, clientLabel) : undefined;
-        session = { id, principal, pool, version: negotiated,
-          server: new RemoteMcpServer(authorizedEngines, (message) => output.push(message), negotiated, clientLabel, id, pool?.clients,
-            verified ? method => options.authorization!.canMethod(principal, method) : undefined, verified?.id), messages: output,
+        session = { id, principal, pool, version: negotiated, urlCapable: supportsUrl(negotiated, params.capabilities),
+          server: new RemoteMcpServer(authorizedEngines, (message) => output.getStore()!.push(message), negotiated, clientLabel, id, pool?.clients,
+            verified ? method => options.authorization!.canMethod(principal, method) : undefined, verified?.id),
           tail: Promise.resolve(), queued: 0, reading: 0, lastUsed: Date.now(), notifications: new McpNotifications() };
         sessions.set(session.id, session);
         options.events?.emit("client.connected", { caller: session.server.caller });
@@ -358,7 +438,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
       for (const _ of requests) children.push(batch ? new Attempt(parent.sink,parent.id) : parent);
       const dispatch = async (): Promise<Record<string, unknown>[]> => {
         requireActive(current);
-        current.messages.length = 0;
+        const messages: Record<string, unknown>[] = [];
         current.server.deadlineAt = Math.floor(deadline - Math.min(100, budgetMs / 10));
         for (const [index,message] of requests.entries()) {
           const child = children[index];
@@ -371,7 +451,20 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
             if (typeof deviceId === "string" && !authorizedEngines.has(deviceId)) throw new HttpError(404, "unknown or unauthorized engine");
           }
           await child.run(async () => {
-            await current.server.receive(message);
+            const receive = () => output.run(messages, () => current.server.receive(message));
+            if (current.urlCapable && message.method === "tools/call") {
+              await navigation.run(async (url, expiry, valid) => {
+                if (stream || parent.expired || response.destroyed || response.writableEnded) return false;
+                const exchange = new UrlExchange(response, message.id, verified?.grant);
+                stream = current.pending = exchange;
+                try {
+                  return await exchange.ask(url, Math.min(expiry, current.server.deadlineAt),
+                    () => sessions.get(current.id) === current && !parent.expired && valid());
+                } finally {
+                  if (current.pending === exchange) current.pending = undefined;
+                }
+              }, receive);
+            } else await receive();
             // Validation and grant failures can finish before the forwarder.
             if (message.method === "tools/call" && !child.terminal && child.evidence) {
               const denied = ["rejected", "not_sent"].includes(child.evidence.execution);
@@ -388,13 +481,21 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
           if (batch && !child.terminal) child.log("terminal");
           if (current.server.initialized) current.notifications.ready();
         }
-        return current.messages.filter((message) => "id" in message).slice();
+        return messages.filter((message) => "id" in message).slice();
       };
       const replies = await bounded(enqueue(current, () => verified ? options.authorization!.run(verified, dispatch) : dispatch()), deadline);
-      if (!replies.length) json(response, 202);
+      if (stream && response.headersSent) stream.finish(replies[0]);
+      else if (!replies.length) json(response, 202);
       else json(response, 200, batch ? replies : replies[0]);
     } catch (cause) {
       const status = cause instanceof HttpError || cause instanceof GatewayHttpError ? cause.status : 503;
+      if (stream && response.headersSent) {
+        if (status === 408) parent.expired = true;
+        httpFailure(parent, status);
+        parent.log("response");
+        stream.finish();
+        return;
+      }
       if (status === 408 || status === 413) response.setHeader("connection", "close");
       let message = cause instanceof HttpError ? cause.message : "MCP request failed";
       if (status === 408) {

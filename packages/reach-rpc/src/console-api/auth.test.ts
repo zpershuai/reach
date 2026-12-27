@@ -372,6 +372,36 @@ test("CSRF, Origin and credential isolation protect the console and data plane",
   } finally { await f.close(); }
 });
 
+test("parallel password checks reserve the remaining sign-in attempts before scrypt", async () => {
+  const f = await fixture();
+  try {
+    await f.setup();
+    f.reset();
+    await f.call("me");
+    const login = () => f.call("login", { username: "owner", password: "wrong" });
+    assert.equal((await login()).response.status, 401);
+    const results = await Promise.all(Array.from({ length: 10 }, login));
+    assert.equal(results.filter(r => r.response.status === 401).length, 4);
+    assert.equal(results.filter(r => r.response.status === 429).length, 6);
+    f.advance(30_000);
+    assert.equal((await f.call("login", { username: "owner", password: "a long owner password" })).response.status, 200);
+  } finally { await f.close(); }
+});
+
+test("an open sign-in form survives anonymous visits and expires after use", async () => {
+  const f = await fixture();
+  try {
+    const initial = await f.call("me");
+    const cookie = "reach_console_bootstrap=" + f.cookies().get("reach_console_bootstrap");
+    for (let i = 0; i < 1024; i += 16) {
+      await Promise.all(Array.from({ length: 16 }, async () => (await fetch(f.base + "/api/console/me")).json()));
+    }
+    const credentials = { username: "owner", password: "a long owner password" };
+    assert.equal((await f.call("setup", { ...credentials, token: "test-setup-token" })).response.status, 200);
+    assert.equal((await f.call("login", credentials, { cookie, "x-csrf-token": initial.data.csrfToken })).response.status, 403);
+  } finally { await f.close(); }
+});
+
 test("five failed setup attempts apply back-off even when credentials become correct", async () => {
   const f = await fixture();
   try {

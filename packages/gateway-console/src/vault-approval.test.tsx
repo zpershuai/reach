@@ -1,9 +1,44 @@
 import { StrictMode } from "react";
 import { expect, it, vi } from "vitest";
-import { fireEvent, renderHook, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, renderHook, render, screen, waitFor } from "@testing-library/react";
 import { webcrypto } from "node:crypto";
 import { takeLocator, useVaultLocator, VaultApproval } from "./VaultApproval";
 import { consoleStore } from "./store";
+
+it.each(["accept", "cancel", "pagehide", "unmount"])("waits for navigation before review on %s", async outcome => {
+  vi.useFakeTimers();
+  const locator = "ab".repeat(32);
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ state: "awaiting_navigation" }))
+    .mockResolvedValueOnce(outcome === "accept"
+      ? Response.json({ scope: { mode: "once", useUntil: Date.now() + 55000 } })
+      : Response.json({ code: "CREDENTIAL_NOT_FOUND" }, { status: 404 }));
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const page = render(<StrictMode><VaultApproval locator={locator} /></StrictMode>);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for confirmation");
+    expect(screen.queryByLabelText("Application password")).toBeNull();
+    expect(screen.queryByText("Approve one use")).toBeNull();
+    if (outcome === "pagehide") fireEvent(window, new Event("pagehide"));
+    if (outcome === "unmount") page.unmount();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    if (outcome === "pagehide" || outcome === "unmount") {
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } else {
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      for (const [url, request] of fetcher.mock.calls) {
+        expect(url).toBe("/api/console/vault/lookup");
+        expect(JSON.parse(request.body)).toEqual({ locator, mode: "once" });
+      }
+      if (outcome === "accept") expect(screen.getByLabelText("Application password")).toBeVisible();
+      else expect(screen.getByRole("status")).toHaveTextContent("Review unavailable");
+    }
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("clears the fragment and password, sending only encrypted input", async () => {
   const locator = "ab".repeat(32);

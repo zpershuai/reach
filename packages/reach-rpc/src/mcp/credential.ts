@@ -23,6 +23,10 @@ const request = base.extend({
     .max(2048)
     .regex(/^https:\/\/[a-zA-Z0-9.\[\]:-]+\/console\/#vault\/[0-9a-f]{64}$/),
 });
+const elicited = base.extend({
+  state: z.literal("requested"),
+  approvalDelivery: z.literal("elicitation"),
+});
 const status = z.union([
   base.extend({
     state: z.enum([
@@ -50,7 +54,7 @@ const status = z.union([
 export function credentialReply(action: Action, params: Record<string, unknown>, value: unknown) {
   const failed = error.safeParse(value);
   if (failed.success) return toolError(failed.data.error);
-  const parsed = (action === "request" ? request : status).safeParse(value);
+  const parsed = (action === "request" ? z.union([request, elicited]) : status).safeParse(value);
   if (
     !parsed.success ||
     (action !== "request" && parsed.data.authorizationId !== params.authorizationId) ||

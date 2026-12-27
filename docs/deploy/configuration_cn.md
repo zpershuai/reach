@@ -27,7 +27,7 @@
 | OAuth token | 已批准应用私有设置 | 当前策略；旧 legacy-global 应用须复核 |
 | Engine token | Gateway env、Mac Engine env | Engine 心跳认证，绑定配置的 Engine ID |
 | session token | Gateway 心跳响应，Engine 短期持有 | 建立一次 WSS 会话；30 秒有效且只可消费一次 |
-| grant ID | Gateway 内存，客户端短期持有 | 文件 grant 按工作区、路径、方法授权写入；进程 grant 按 sessionId 与 execute（workspace/script/launchId）或 control（processId）授权；均检查有效期，当前为 5 分钟 |
+| grant ID | Gateway 内存，客户端短期持有 | 文件 grant 按工作区、路径、方法授权写入；进程 grant 按 sessionId 与 execute（workspace/script/launchId）或 control（processId）授权；两类 grant 的有效期均为 5 分钟。每台 Engine 的每类有效 grant 上限为 4,096 个，超限后申请该类 grant 返回 HTTP 429 |
 
 两份长期 token 必须不同，至少 32 字符。推荐各生成 32 随机字节的十六进制字符串，即 64 字符。Engine token 只接受 ASCII 字母、数字和 `-_.`，十六进制值符合要求。生产环境采用 TLS 校验证书，不关闭证书检查。
 
@@ -108,7 +108,7 @@ PY
 | `REACH_MCP_ALLOWED_ORIGINS` | 空 | HTTP MCP 允许的完整 Origin，逗号分隔；默认拒绝带 Origin 的请求，无该头的云端客户端正常使用 |
 | `REACH_MCP_SESSION_IDLE_MS` | `300000` | HTTP MCP 空闲过期时间；过期关闭所持有的 Engine 会话 |
 | `REACH_MCP_RESPONSE_TIMEOUT_MS` | `25000` | HTTP MCP 响应预算，覆盖请求体读取、排队和执行 |
-| `REACH_MCP_MAX_SESSIONS` | `128` | HTTP MCP 会话总上限，含待清理会话 |
+| `REACH_MCP_MAX_SESSIONS` | `128` | HTTP MCP 会话总上限，含待清理会话。每个 Controller 或委托令牌身份最多占一半，向下取整且至少 1 个，默认 64 个。达到上限时优先回收本客户端最久未使用的空闲 OAuth 会话。新客户端也可使用其他客户端多出的空闲 OAuth 会话名额。正在处理请求、接收通知或等待桌面审批的会话受保护。无可用名额时初始化返回 HTTP 503 |
 | `REACH_MCP_MAX_QUEUE` | `16` | 每个 HTTP MCP 会话正在读取请求体、排队和运行的请求总上限，满时返回 429 |
 
 三项认证配置只设置其中一项会启动失败；非回环监听必须启用认证。Docker 内监听所有容器接口不等于公开 VPS 端口，公开范围由 Compose 的 `127.0.0.1:28787:8787` 决定。
@@ -180,3 +180,23 @@ Engine 按以下顺序选择工作区：显式 `REACH_WORKSPACES_FILE` → 任�
 文件形如 `{"workspaces":{"docs":{"path":"/home/example/documents","process":false}}}`。只允许 `workspaces` 和每项的 `path`、可选 `process`，至少一个非空名称及已存在的绝对目录，拒绝未知键。Gateway 设置和凭证继续放在服务的私有环境文件中，不能放入工作区 JSON。
 
 文件模式每 2 秒轮询并确认内容变化，Unix `SIGHUP` 请求下次循环立即重载。整个文件验证成功后在请求之间原子应用；无效、不可读、删除的文件保留最后有效配置，输出不含文件内容的 `WORKSPACE_RELOAD_FAILED` 诊断。建议写临时文件后重命名。移除/更换根目录会失效对应游标并停止对应进程，关闭执行也会停止进程。会话内刷新 ready 后可重新调用 `list_workspaces`。先升级 Gateway 到 0.7.2；再升级 Engine 到 0.3.2 以启用工作区文件热重载。旧 Gateway 无法在更换根目录时撤销旧 grant，应改用新名称。完整格式及行为见 [Engine](engine_cn.md)。
+
+## 桌面审批入口
+
+在 Gateway 上设置 `REACH_DESKTOP_APPROVAL`，其值为 OAuth 主体和模式组成的 JSON 二元组数组。留空时请取消设置该变量，保持原有私密链接。格式错误或主体重复会阻止启动。以下为专属单用户客户端的 shell 示例。
+
+```sh
+export REACH_DESKTOP_APPROVAL='[["oauth:example-client","required"]]'
+```
+
+将主体替换为客户端页面中的稳定 ID，实际配置应私密保存。审批入口策略适用于已明确分配的 `desktop/unlock`。
+
+使用 `required` 时，**该主体的整个 HTTP MCP 连接**（包括其他工具）只支持 `initialize` 握手协议的最新版 `2025-11-25`。提出旧版本的客户端必须切换到此版本，否则需断开连接。建议使用专属主体，避免影响其他客户端。`legacy` 和 `prefer` 仍可协商旧版。
+
+| 模式 | 十一月版 HTTP 声明 URL 能力 | 不支持的客户端或直接控制接口 |
+| --- | --- | --- |
+| legacy（默认） | 私密链接 | 私密链接 |
+| prefer | URL 提示 | 私密链接 |
+| required | URL 提示 | 准备前拒绝 |
+
+先[验证客户端](mcp_cn.md#无凭据测试-url-导航)，升级桌面宿主，确认新 OAuth 授权与指定审批人为同一管理员。导航选择共用响应时限（默认 25 秒），网页审批和实际使用仍有独立期限。严格模式回滚时先删除桌面分配，清理待审批请求，验证访问已被拒绝，再调整配置。保留升级后的数据库。若要降级程序，请使用升级前的兼容备份。

@@ -12,6 +12,7 @@ import type { ClientAccess } from "./client-access.js";
 const accessTtlMs = 60 * 60 * 1000;
 const refreshTtlMs = 30 * 24 * 60 * 60 * 1000;
 const codeTtlMs = 5 * 60 * 1000;
+const maxSignedRequestLength = 16 * 1024;
 const pendingTtlMs = 10 * 60 * 1000;
 const unapprovedTtlMs = 60 * 60 * 1000;
 const maxUnapprovedClients = 256;
@@ -20,7 +21,13 @@ const scope = "reach";
 const authMethods = ["none", "client_secret_post", "client_secret_basic"] as const;
 type AuthMethod = typeof authMethods[number];
 
-export interface OAuthClient { id: string; name: string }
+export interface GrantBinding {
+  readonly family: string;
+  readonly subject: number;
+  active(): boolean;
+}
+
+export interface OAuthClient { id: string; name: string; grant?: GrantBinding }
 
 interface ClientRow { id: string; name: string; redirectUris: string[]; authMethod: AuthMethod; secretDigest: string | null }
 
@@ -34,7 +41,7 @@ interface AuthorizationRequest {
   expiresAt: number;
 }
 
-interface AuthorizationCode { clientId: string; redirectUri: string; challenge: string; expiresAt: number; revision: number }
+interface AuthorizationCode { subject: number; clientId: string; redirectUri: string; challenge: string; expiresAt: number; revision: number }
 
 class OAuthError extends Error {
   constructor(readonly status: number, readonly error: string, description: string, readonly retryAfter?: number) { super(description); }
@@ -131,11 +138,23 @@ export class OAuthServer {
     if (!authorization?.startsWith("Bearer ")) return undefined;
     const token = authorization.slice(7).trim();
     if (!/^reach_at_[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
-    const row = this.store.db.prepare(`SELECT c.id, c.name, c.last_used_at FROM oauth_tokens t JOIN oauth_clients c ON c.id = t.client_id
+    const row = this.store.db.prepare(`SELECT c.id, c.name, c.last_used_at, t.family, t.subject_id FROM oauth_tokens t JOIN oauth_clients c ON c.id = t.client_id
       WHERE t.digest=? AND t.kind='access' AND t.expires_at > ?`).get(credentialDigest(token), this.now());
     if (!row || !this.active(String(row.id))) return undefined;
     if (this.now() - Number(row.last_used_at ?? 0) >= 60_000) this.store.db.prepare("UPDATE oauth_clients SET last_used_at=? WHERE id=?").run(this.now(), row.id);
-    return { id: String(row.id), name: String(row.name) };
+    const id = String(row.id);
+    const family = String(row.family);
+    const subject = Number(row.subject_id);
+    const grant = subject > 0 ? {
+      family, subject,
+      // A pending approval survives the gap between access expiry and refresh.
+      // Only an unexpired access token can authenticate an incoming request above.
+      active: () => !!this.store.db.prepare(`SELECT 1 FROM oauth_tokens t JOIN users u ON t.subject_id=u.id
+        WHERE t.client_id=? AND t.family=? AND t.subject_id=? AND t.expires_at>?
+          AND (t.kind='access' OR (t.kind='refresh' AND t.used_at IS NULL))
+          AND u.disabled=0 AND u.role='admin'`).get(id, family, subject, this.now()),
+    } : undefined;
+    return { id, name: String(row.name), grant };
   }
 
   /** Approved clients for the console. */
@@ -283,7 +302,7 @@ export class OAuthServer {
   }
 
   private openRequest(value: unknown): AuthorizationRequest | undefined {
-    if (typeof value !== "string" || value.length > 4096) return undefined;
+    if (typeof value !== "string" || value.length > maxSignedRequestLength) return undefined;
     const [payload, signature, extra] = value.split(".");
     if (!payload || !signature || extra !== undefined
       || !equal(signature, createHmac("sha256", this.requestKey).update(payload).digest("base64url"))) return undefined;
@@ -306,9 +325,10 @@ export class OAuthServer {
     if (resource !== null && resource.replace(/\/$/, "") !== this.resource && resource.replace(/\/$/, "") !== this.issuer) { fail("invalid_target", "Unknown resource"); return; }
     const approver = this.approver();
     if (!approver) { this.page(response, lang, 503, "notSetup", `<p>${escapeHtml(messages[lang].notSetupNote)}</p>`); return; }
+    const signed = this.signRequest({ approver: approver.binding, clientId: client.id, redirectUri, state, challenge, expiresAt: this.now() + pendingTtlMs });
+    if (signed.length > maxSignedRequestLength) throw new OAuthError(400, "invalid_request", "Authorization request is too large");
     // Keeps an unapproved registration alive while its owner is using it.
     this.store.db.prepare("UPDATE oauth_clients SET last_used_at=? WHERE id=? AND approved_at IS NULL").run(this.now(), client.id);
-    const signed = this.signRequest({ approver: approver.binding, clientId: client.id, redirectUri, state, challenge, expiresAt: this.now() + pendingTtlMs });
     this.consent(response, lang, signed, client, redirectUri, approver.sole);
   }
 
@@ -337,7 +357,6 @@ export class OAuthServer {
       return;
     }
     const peer = this.auth.peers.resolve(request);
-    this.auth.checkLimit(peer);
     // Only admins approve: the role is checked after the password and before any second factor is
     // asked for or consumed, and a read-only account fails exactly like wrong credentials.
     const username = approver.sole
@@ -361,7 +380,7 @@ export class OAuthServer {
     this.store.db.prepare("UPDATE oauth_clients SET approved_at=coalesce(approved_at, ?) WHERE id=?").run(this.now(), client.id);
     for (const [key, value] of this.codes) if (value.expiresAt <= this.now()) this.codes.delete(key);
     const code = randomBytes(32).toString("base64url");
-    this.codes.set(credentialDigest(code), { clientId: client.id, redirectUri: pending.redirectUri, challenge: pending.challenge, expiresAt: this.now() + codeTtlMs, revision: approved.policyRevision });
+    this.codes.set(credentialDigest(code), { subject: check.user.id, clientId: client.id, redirectUri: pending.redirectUri, challenge: pending.challenge, expiresAt: this.now() + codeTtlMs, revision: approved.policyRevision });
     this.auth.action(`oauth.authorize:${client.name}`, profile(check.user));
     redirect(response, this.callback(pending.redirectUri, { code, state: pending.state }));
   }
@@ -382,8 +401,12 @@ export class OAuthServer {
       const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
       const separator = decoded.indexOf(":");
       if (separator < 0) throw new OAuthError(401, "invalid_client", "Malformed client credentials");
-      id = decodeURIComponent(decoded.slice(0, separator));
-      secret = decodeURIComponent(decoded.slice(separator + 1));
+      try {
+        id = decodeURIComponent(decoded.slice(0, separator));
+        secret = decodeURIComponent(decoded.slice(separator + 1));
+      } catch {
+        throw new OAuthError(401, "invalid_client", "Malformed client credentials");
+      }
       method = "client_secret_basic";
     }
     const client = this.client(id);
@@ -396,12 +419,12 @@ export class OAuthServer {
     return client;
   }
 
-  private issue(clientId: string, family: string): Record<string, unknown> {
+  private issue(clientId: string, family: string, subject: number | null): Record<string, unknown> {
     const access = `reach_at_${randomBytes(32).toString("base64url")}`;
     const refresh = `reach_rt_${randomBytes(32).toString("base64url")}`;
-    const insert = this.store.db.prepare("INSERT INTO oauth_tokens(digest,kind,client_id,family,expires_at) VALUES (?,?,?,?,?)");
-    insert.run(credentialDigest(access), "access", clientId, family, this.now() + accessTtlMs);
-    insert.run(credentialDigest(refresh), "refresh", clientId, family, this.now() + refreshTtlMs);
+    const insert = this.store.db.prepare("INSERT INTO oauth_tokens(digest,kind,client_id,family,expires_at,subject_id) VALUES (?,?,?,?,?,?)");
+    insert.run(credentialDigest(access), "access", clientId, family, this.now() + accessTtlMs, subject);
+    insert.run(credentialDigest(refresh), "refresh", clientId, family, this.now() + refreshTtlMs, subject);
     this.store.db.prepare("DELETE FROM oauth_tokens WHERE expires_at <= ?").run(this.now());
     return { access_token: access, token_type: "Bearer", expires_in: accessTtlMs / 1000, refresh_token: refresh, scope };
   }
@@ -425,7 +448,7 @@ export class OAuthServer {
       if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !equal(createHash("sha256").update(verifier).digest("base64url"), grant.challenge)) {
         throw new OAuthError(400, "invalid_grant", "PKCE verification failed");
       }
-      send(response, 200, this.store.transaction(() => this.issue(client.id, randomUUID())));
+      send(response, 200, this.store.transaction(() => this.issue(client.id, randomUUID(), grant.subject)));
       return;
     }
     if (body.grant_type === "refresh_token") {
@@ -443,7 +466,7 @@ export class OAuthServer {
         }
         this.store.db.prepare("UPDATE oauth_tokens SET used_at=? WHERE digest=?").run(this.now(), row.digest);
         this.store.db.prepare("DELETE FROM oauth_tokens WHERE family=? AND kind='access'").run(row.family);
-        return this.issue(client.id, String(row.family));
+        return this.issue(client.id, String(row.family), row.subject_id === null ? null : Number(row.subject_id));
       });
       if (replayed) this.access?.invalidateOAuth(client.id);
       if (!result) throw new OAuthError(400, "invalid_grant", "Refresh token is invalid, expired or revoked");

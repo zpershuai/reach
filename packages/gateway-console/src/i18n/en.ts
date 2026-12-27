@@ -14,6 +14,7 @@ export const en = {
     granted: "Approved for one use.",
     denied: "Request denied.",
     expired: "Review closed. Reopen the original link to check availability.",
+    waiting: "Waiting for confirmation from your MCP client. This page will update automatically.",
     unavailable: "Review unavailable or expired. Check the original request before opening a fresh review.",
     unknown: "Decision unconfirmed. Check request status before taking further action. Do not resubmit.",
     title: "Credential requests",

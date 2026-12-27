@@ -2,7 +2,11 @@
 
 English | [简体中文](versions_cn.md)
 
-MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.0`, Gateway `0.12.0` and stdio MCP Connector `0.6.0`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.1`, Gateway `0.12.2` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+
+Gateway `0.12.2` and Engine `0.6.1` keep sessions alive during slow replies. Gateway bounds MCP sessions per fixed token and fixes concurrent sign-in throttling. Engine honors `!` in search-root `.gitignore` rules and evicts the oldest unfinished query when another needs its slot. Gateway and stdio MCP `0.6.1` describe search exclusions and report oversized ignore rules.
+
+Gateway `0.12.1` adds optional [URL elicitation for desktop unlock](configuration.md#desktop-approval-delivery) over HTTP MCP `2025-11-25`. Supported clients can open the approval page without exposing its URL in the tool result. Existing installations keep private links by default.
 
 All three components support end-to-end RPC diagnostics. Gateway `0.12.0` simplifies MCP OAuth consent. New approvals grant read, write and execute access to the `default` workspace on current and future devices, subject to local device permissions. Upgrading preserves the scope of existing grants.
 
@@ -39,7 +43,7 @@ All components use reach-rpc/1.0; optional additions are ignored by older compon
 
 | Combination | Status | Limits/result |
 | --- | --- | --- |
-| Gateway 0.12.0 + Engine 0.6.0 + stdio MCP 0.6.0 | Current | Configure a skill directory and grant access. Select a device and refresh the tool list. HTTP MCP ships with Gateway. |
+| Gateway 0.12.2 + Engine 0.6.1 + stdio MCP 0.6.1 | Current | Configure a skill directory and grant access. Select a device and refresh the tool list. HTTP MCP ships with Gateway. |
 | Gateway 0.7.x + Engine 0.3.x | Supported | Dynamic workspaces, generation revocation, execution metadata |
 | Gateway 0.7.x + Engine 0.2.x | Supported with reduction | File operations work; no generations, grants revoked only on removal, no JSON hot reload |
 | Gateway 0.5–0.6 + Engine 0.3.x | Compatible, discouraged | File operations work; same-name root replacement leaves old grants up to five minutes. Upgrade Gateway first |
@@ -75,10 +79,10 @@ Example:
 
 ```json
 {
-  "mcpVersion": "0.6.0",
+  "mcpVersion": "0.6.1",
   "deviceId": "engine-a",
-  "gatewayVersion": "0.12.0",
-  "engineVersion": "0.6.0"
+  "gatewayVersion": "0.12.2",
+  "engineVersion": "0.6.1"
 }
 ```
 
@@ -91,8 +95,8 @@ engineVersion is last reported, not current online proof. After Gateway restart 
 For a changed Gateway/MCP package, for example:
 
 ```bash
-npm --prefix packages/reach-rpc version 0.12.0 --no-git-tag-version
-npm --prefix packages/grok-bot-mcp-connector version 0.6.0 --no-git-tag-version
+npm --prefix packages/reach-rpc version 0.12.2 --no-git-tag-version
+npm --prefix packages/grok-bot-mcp-connector version 0.6.1 --no-git-tag-version
 ```
 
 Run only for changed components. npm updates Gateway lockfile. After Engine manifest edits run cargo check --workspace to refresh Cargo.lock.

@@ -36,7 +36,7 @@ HTTP 固定展示 `list_devices`、`get_versions`、`pick_device`、`list_worksp
 
 `session_close` 不会关闭其他调用者持有的 Engine；当前 MCP 会话没有持有该设备而设备仍被占用时，返回 `ENGINE_BUSY`。会话退役后立即安排清理，读取请求体期间的 POST 和仍在排队的请求不得再启动工具，返回 404；已经执行的操作结束后再清理，超时不表示写入已取消。
 
-初始化返回 `Mcp-Session-Id`，后续请求需携带它；丢失返回 400，未知或过期返回 404，客户端需重新初始化。支持 MCP `2025-03-26` 与 `2025-06-18`，后续 `MCP-Protocol-Version` 必须匹配协商版本。客户端通知返回空 202，POST 请求继续返回 JSON。
+初始化返回 `Mcp-Session-Id`。后续请求缺少该标识时返回 400。会话未知或过期时返回 404，客户端需重新初始化。支持 MCP `2025-03-26`、`2025-06-18` 和 `2025-11-25`，仅三月版支持批处理。后续 `MCP-Protocol-Version` 必须匹配协商版本。客户端通知返回空 202，普通 POST 返回 JSON。十一月版会话声明 `capabilities.elicitation.url: {}` 后可在原 POST 的 SSE 流收到 `elicitation/create`，在同一认证会话 POST JSON-RPC 回复（返回空 202），最终工具结果结束原流。代理应关闭缓冲。导航选择共用原响应时限（默认 25 秒），不重放，网页审批独立进行。
 
 Gateway 声明 `capabilities.tools.listChanged: true`。客户端可使用同一 `/mcp` URL 发起 GET，携带认证、会话与协议头，并声明 `Accept: text/event-stream`，接收 `notifications/tools/list_changed`。每个会话最多保留一条通知流，新 GET 替换旧流；断开通知流不会关闭 Engine 会话。首次连接或重连通知流后，Gateway 在收到 `notifications/initialized` 后发送一次工具列表失效通知，客户端应重新请求 `tools/list`。当前 HTTP 工具集合固定，不会因心跳、选中设备或每次工具调用而反复通知；服务端工具目录变更时可通过通知入口通知已连接客户端。
 
@@ -44,7 +44,7 @@ Gateway 声明 `capabilities.tools.listChanged: true`。客户端可使用同一
 
 默认响应预算 25 秒，包含排队和执行；MCP 空闲 TTL 为 5 分钟。HTTP JSON **总请求体**最多 64 KiB，包含转义和元数据，Caddy 的现有 `max_size 64KB` 无需修改。WebSocket 上限仍是 1 MiB。写入前读取 `revision`，覆盖/编辑时传 `ifMatch`，新文件用 `mode: create`。超时后先重新读取，不能假设写入未提交或直接重试。
 
-64 KiB 按收到的 HTTP 请求体计算，Gateway 添加的内部会话、权限和截止时间字段不会减少这份额度。读取请求体、排队和正在执行的请求共同计入每会话请求上限；读取请求体期间不会触发空闲过期，但仍受响应预算约束。
+64 KiB 按收到的 HTTP 请求体计算，Gateway 添加的内部会话、权限和截止时间字段不会减少这份额度。读取请求体、排队和正在执行的请求共同计入每会话请求上限；读取请求体期间不会触发空闲过期，但仍受响应预算约束。等待导航确认时，额外保留一个受限读取名额，允许回复、`ping` 或取消通知及时处理。发送 `notifications/cancelled` 时，在相同会话和授权下将原工具调用 ID 填入 `params.requestId`。普通工具调用仍需排队。
 
 所有方法都检查 Owner、delegated 或 OAuth access token（见下节）；无认证只允许回环监听。默认拒绝带有 `Origin` 的请求，无该头的客户端可正常连接。接入时必须在实际宿主核对该请求头；若发送，在 Gateway 配置 `REACH_MCP_ALLOWED_ORIGINS` 为观察到并批准的完整 Origin，多个值用逗号分隔；若不发送，保留空配置。不要使用通配符或关闭检查，核对时不要记录 Authorization。HTTP 参数见 [configuration.md](configuration_cn.md)，完整验证见 [verification.md](verification_cn.md)。以下方式 A–C 专用于 stdio。
 
@@ -275,3 +275,26 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 ### RPC 失败后的处理
 
 从 `result._meta["reach/diagnostic"]` 或 JSON-RPC 的 `error.data` 读取 `code`、`stage`、`execution`、`nextAction` 和 `diagnosticId`。写入返回 `DEADLINE_EXCEEDED / reply / unknown / reread` 时可能已提交，先重读并核对修订号。进程启动结果未知时，在原会话按原 launchId 查询状态。只有确认不存在后才能用相同参数和原 launchId 重试。关闭超时应检查会话状态，本地断开不能证明远端清理完成。不要重放部分执行的批次。原会话不可用时请授权运维人员按诊断编号核查。
+
+## 无凭据测试 URL 导航
+
+在仓库根目录用 Node 24 运行 `node scripts/elicitation-probe.mjs`。在隔离的客户端配置里临时添加输出的回环地址，使用 Streamable HTTP，无需凭据。探针只接受不含 Origin 和 Authorization 的非浏览器 POST。测试远程客户端时使用独立、已获授权且仅限测试客户端访问的 HTTPS 测试入口。不要将探针接入生产路由。
+
+探针和 `required` 模式的 OAuth 主体对整个会话只协商 `2025-11-25`，即使客户端最初提出 `2025-06-18`。对照探针输出的 `offered` 和 `negotiated`，确认客户端后续请求采用协商版本，并声明 `elicitation.url`。仅发送空的 `elicitation` 对象或只声明 `form` 均无法启用 URL 提示。
+
+分别在 Codex 和 ChatGPT 用空参数调用 `probe_navigation`。检查访问前是否显示完整的 https://example.com/ 地址。确认客户端不会预取页面，浏览器环境独立，对话结果不含链接或网页数据。分开验证接受、拒绝、关闭和等待 25 秒超时。接受应在浏览器交互结束前返回。私下记录耗时和观察结果，缺少证据的路径标为未验证并保持禁用。完成后移除临时配置并停止探针。
+
+### 桌面导航的账户条件
+
+使用专属的单用户 OAuth 客户端。新授权会在服务端记录已验证的控制台管理员，刷新时保留绑定。旧授权保持原有范围，不自动绑定。客户端名称或共享令牌无法确认个人身份。重新授权前先核对权限，重新授权会将策略替换为所有设备的默认工作区权限，并清除技能和凭据分配。先恢复预期的访问限制，再为同一管理员重新分配准确的目标。网页审批仍需复验身份。
+
+### 桌面宿主协议
+
+为已验证的客户端设置[桌面审批入口](configuration_cn.md#桌面审批入口)。`required` 禁止不支持的路径获取链接，`prefer` 在缺少 URL 能力时可返回私密链接，`legacy` 保持原流程。发出提示后失败一律不降级。回滚前先移除严格模式下的桌面分配。
+
+每个设备和准确目标只在内存保留一个任务。申请前启动持续监视并检查资格。只接受原调用返回的未过期 requested 回执，包含 authorizationId、expiresAt、state 和以下两个字段之一。
+
+- `approvalUrl` 必须匹配登记的 HTTPS 源、规范路径 `/console/#vault/` 和 64 位小写十六进制定位符。仅向原私密会话展示。
+- `approvalDelivery` 为 `elicitation` 表示客户端已展示导航提示，不索要链接或密码。回复可省略 content 或传空对象，拒绝其他输入。
+
+导航选择默认限时 25 秒。打开页面不会授予权限。提前打开时，页面会提示等待并自动查询，直到客户端确认或请求结束。访问令牌过期时，同一授权下有效且未使用的刷新令牌可保持待审批状态。再次调用前需刷新令牌，审批期限不变。仅指定管理员可批准一次使用且不保存。仅关闭网页仍保持待审批。轮询原请求，遇取消、到期、监视中断、手动解锁或目标变化时停止并撤销未使用的授权。状态为 granted 后再次核对原桌面仍锁定，最多调用一次。结果不明时只读复核。只有 consumed、outcome 为 success、retention 为 none 且独立确认原桌面已解锁并就绪后才报告成功。

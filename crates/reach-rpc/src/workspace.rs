@@ -20,7 +20,7 @@ use crate::{
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -65,7 +65,7 @@ impl std::error::Error for FilesystemError {}
 
 pub struct WorkspaceFilesystem {
     roots: HashMap<String, PathBuf>,
-    cursors: HashMap<String, CursorSnapshot>,
+    cursors: VecDeque<(String, CursorSnapshot)>,
     write_lock: Mutex<()>,
     cancelled: Flag,
 }
@@ -78,7 +78,7 @@ impl WorkspaceFilesystem {
             .collect();
         Self {
             roots,
-            cursors: HashMap::new(),
+            cursors: VecDeque::new(),
             write_lock: Mutex::new(()),
             cancelled: Flag::default(),
         }
@@ -86,7 +86,7 @@ impl WorkspaceFilesystem {
 
     pub fn replace_roots(&mut self, next: &crate::workspace_config::WorkspaceSet) {
         let roots = next.roots();
-        self.cursors.retain(|_, cursor| {
+        self.cursors.retain(|(_, cursor)| {
             self.roots
                 .get(&cursor.workspace)
                 .is_some_and(|old| roots.get(&cursor.workspace) == Some(old))
@@ -443,10 +443,18 @@ mod tests {
         fs::rename(dir.path().join("nested"), dir.path().join("original")).unwrap();
         symlink(outside.path(), dir.path().join("nested")).unwrap();
         let mut contents = Vec::new();
-        walk_file_entries(&directory, "", &[], None, None, &mut |file, _| {
-            contents.push(read_regular_file(file, MAX_FILE_BYTES, None)?);
-            Ok(WalkControl::Continue)
-        })
+        walk_file_entries(
+            &directory,
+            "",
+            None,
+            &mut false,
+            None,
+            None,
+            &mut |file, _| {
+                contents.push(read_regular_file(file, MAX_FILE_BYTES, None)?);
+                Ok(WalkControl::Continue)
+            },
+        )
         .unwrap();
         assert_eq!(contents, vec![b"needle\nother\n".to_vec()]);
         assert!(open_verified_directory(dir.path(), "nested").is_err());
@@ -465,28 +473,36 @@ mod tests {
         fs::create_dir(dir.path().join("f-dir")).unwrap();
         let directory = open_verified_directory(dir.path(), ".").unwrap();
         let mut contents = Vec::new();
-        walk_file_entries(&directory, "", &[], None, None, &mut |file, path| {
-            if path == "a.txt" {
-                for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
-                    fs::remove_file(dir.path().join(name)).unwrap();
+        walk_file_entries(
+            &directory,
+            "",
+            None,
+            &mut false,
+            None,
+            None,
+            &mut |file, path| {
+                if path == "a.txt" {
+                    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+                        fs::remove_file(dir.path().join(name)).unwrap();
+                    }
+                    symlink(outside.path().join("secret.txt"), dir.path().join("a.txt")).unwrap();
+                    assert!(std::process::Command::new("mkfifo")
+                        .arg(dir.path().join("b.txt"))
+                        .status()
+                        .unwrap()
+                        .success());
+                    fs::create_dir(dir.path().join("c.txt")).unwrap();
+                    symlink(outside.path().join("secret.txt"), dir.path().join("d.txt")).unwrap();
+                    fs::remove_dir(dir.path().join("f-dir")).unwrap();
+                    symlink(outside.path(), dir.path().join("f-dir")).unwrap();
                 }
-                symlink(outside.path().join("secret.txt"), dir.path().join("a.txt")).unwrap();
-                assert!(std::process::Command::new("mkfifo")
-                    .arg(dir.path().join("b.txt"))
-                    .status()
-                    .unwrap()
-                    .success());
-                fs::create_dir(dir.path().join("c.txt")).unwrap();
-                symlink(outside.path().join("secret.txt"), dir.path().join("d.txt")).unwrap();
-                fs::remove_dir(dir.path().join("f-dir")).unwrap();
-                symlink(outside.path(), dir.path().join("f-dir")).unwrap();
-            }
-            contents.push((
-                path.to_owned(),
-                read_regular_file(file, MAX_FILE_BYTES, None)?,
-            ));
-            Ok(WalkControl::Continue)
-        })
+                contents.push((
+                    path.to_owned(),
+                    read_regular_file(file, MAX_FILE_BYTES, None)?,
+                ));
+                Ok(WalkControl::Continue)
+            },
+        )
         .unwrap();
         assert_eq!(
             contents,
@@ -499,7 +515,7 @@ mod tests {
 
     #[test]
     fn reads_lists_stats_writes_and_edits() {
-        let (_dir, mut workspace) = fixture();
+        let (dir, mut workspace) = fixture();
         let read = workspace
             .read(&FsReadParams {
                 workspace: "fixture".into(),
@@ -565,6 +581,10 @@ mod tests {
                 if_match: Some(written.revision),
             })
             .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "second"
+        );
         assert_eq!(edited.replacements, 1);
         assert_ne!(edited.revision, written_revision);
 
@@ -596,6 +616,244 @@ mod tests {
                 .code,
             OLD_STRING_NOT_FOUND
         );
+    }
+
+    #[test]
+    fn full_cursor_table_evicts_only_the_oldest_when_a_new_snapshot_is_needed() {
+        let (_dir, mut workspace) = fixture();
+        let mut query = FsListParams {
+            workspace: "fixture".into(),
+            path: ".".into(),
+            max_entries: 1,
+            cursor: None,
+        };
+        let cursors: Vec<_> = (0..MAX_CURSORS)
+            .map(|_| workspace.list(&query).unwrap().cursor.unwrap())
+            .collect();
+        query.max_entries = 100;
+        assert!(workspace.list(&query).unwrap().cursor.is_none());
+        query.max_entries = 1;
+        query.cursor = Some(cursors[0].clone());
+        assert!(workspace.list(&query).unwrap().cursor.is_some());
+        query.cursor = None;
+        let newest = workspace.list(&query).unwrap().cursor.unwrap();
+        assert_eq!(workspace.cursors.len(), MAX_CURSORS);
+        query.cursor = Some(cursors[0].clone());
+        assert_eq!(workspace.list(&query).unwrap_err().code, INVALID_CURSOR);
+        for cursor in cursors.into_iter().skip(1).chain([newest]) {
+            query.cursor = Some(cursor);
+            while workspace.list(&query).unwrap().cursor.is_some() {}
+            assert_eq!(workspace.list(&query).unwrap_err().code, INVALID_CURSOR);
+        }
+        assert!(workspace.cursors.is_empty());
+    }
+
+    #[test]
+    fn grep_and_glob_apply_the_last_matching_ignore_rule_before_descending() {
+        let (dir, mut workspace) = fixture();
+        fs::create_dir_all(dir.path().join("src/.git")).unwrap();
+        for file in [
+            "src/main.rs",
+            "src/private.rs",
+            "src/other.rs",
+            "src/.git/objects",
+            "outside.rs",
+        ] {
+            fs::write(dir.path().join(file), "marker").unwrap();
+        }
+        fs::write(
+            dir.path().join(".gitignore"),
+            "/*\n!/src/\n*.rs\n!main.rs\n!/src/private.rs\nprivate.rs\n!.git/\n",
+        )
+        .unwrap();
+        let grep = workspace
+            .grep(&FsGrepParams {
+                workspace: "fixture".into(),
+                path: ".".into(),
+                pattern: "marker".into(),
+                include: vec![],
+                max_matches: 10,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(grep.matches.len(), 1);
+        assert_eq!(grep.matches[0].path, "src/main.rs");
+        assert!(!grep.truncated);
+        let glob = workspace
+            .glob(&FsGlobParams {
+                workspace: "fixture".into(),
+                path: ".".into(),
+                pattern: "**/*".into(),
+                max_results: 10,
+                respect_gitignore: true,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(glob.matches, ["src/main.rs"]);
+    }
+
+    #[test]
+    fn large_ignore_lists_have_a_distinct_limit_and_glob_can_opt_out() {
+        let (dir, mut workspace) = fixture();
+        let ignore = dir.path().join(".gitignore");
+        let mut query = FsGlobParams {
+            workspace: "fixture".into(),
+            path: ".".into(),
+            pattern: "**/*.txt".into(),
+            max_results: 10,
+            respect_gitignore: true,
+            cursor: None,
+        };
+        let mut rules: String = (0..5000).map(|i| format!("*.ignored-{i}\n")).collect();
+        rules.push_str("*.txt\n!needle.txt\n");
+        fs::write(&ignore, rules).unwrap();
+        assert_eq!(
+            workspace.glob(&query).unwrap().matches,
+            ["nested/needle.txt"]
+        );
+        File::create(&ignore)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            workspace.glob(&query).unwrap_err().code,
+            "GITIGNORE_TOO_LARGE"
+        );
+        query.respect_gitignore = false;
+        assert_eq!(workspace.glob(&query).unwrap().matches.len(), 3);
+    }
+
+    #[test]
+    fn grep_limits_literal_matches_lines_and_bytes_in_the_engine() {
+        let (dir, mut workspace) = fixture();
+        let file = dir.path().join("sample.txt");
+        let query = FsGrepParams {
+            workspace: "fixture".into(),
+            path: ".".into(),
+            pattern: "[hit]".into(),
+            include: vec!["sample.txt".into()],
+            max_matches: MAX_GREP_MATCHES as u32,
+            cursor: None,
+        };
+        fs::write(
+            &file,
+            format!(
+                "hit\n[hit]{}\n{}",
+                "x".repeat(MAX_GREP_LINE_BYTES),
+                "[hit]\n".repeat(MAX_GREP_MATCHES)
+            ),
+        )
+        .unwrap();
+        let result = workspace.grep(&query).unwrap();
+        assert_eq!(result.matches.len(), MAX_GREP_MATCHES);
+        assert_eq!(result.matches[0].line, 2);
+        assert_eq!(result.matches[0].content.len(), MAX_GREP_LINE_BYTES);
+        assert!(result.truncated);
+        let mut large = File::create(file).unwrap();
+        large.set_len(MAX_GREP_BYTES as u64).unwrap();
+        use std::io::{Seek, SeekFrom};
+        large.seek(SeekFrom::End(0)).unwrap();
+        large.write_all(b"[hit]").unwrap();
+        let result = workspace.grep(&query).unwrap();
+        assert!(result.matches.is_empty() && result.truncated);
+    }
+
+    #[test]
+    fn glob_ignore_rules_distinguish_directories_and_allow_an_explicit_opt_out() {
+        let (dir, mut workspace) = fixture();
+        fs::write(dir.path().join(".gitignore"), "cache/\n").unwrap();
+        fs::write(dir.path().join("cache"), "file").unwrap();
+        fs::create_dir(dir.path().join("nested/cache")).unwrap();
+        fs::write(dir.path().join("nested/cache/output"), "data").unwrap();
+        let mut query = FsGlobParams {
+            workspace: "fixture".into(),
+            path: ".".into(),
+            pattern: "**/cache**".into(),
+            max_results: 10,
+            respect_gitignore: true,
+            cursor: None,
+        };
+        assert_eq!(workspace.glob(&query).unwrap().matches, ["cache"]);
+        query.respect_gitignore = false;
+        assert_eq!(
+            workspace.glob(&query).unwrap().matches,
+            ["cache", "nested/cache/output"]
+        );
+    }
+
+    #[test]
+    fn grep_skips_git_metadata_and_ignored_files_before_charging_the_byte_budget() {
+        let (dir, mut workspace) = fixture();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        File::create(dir.path().join(".git/objects"))
+            .unwrap()
+            .set_len(MAX_GREP_BYTES as u64 + 1)
+            .unwrap();
+        let result = workspace
+            .grep(&FsGrepParams {
+                workspace: "fixture".into(),
+                path: ".".into(),
+                pattern: "needle".into(),
+                include: vec![],
+                max_matches: 10,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].path, "nested/needle.txt");
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unreadable_child_marks_search_partial_but_does_not_hide_other_matches() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut workspace) = fixture();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            return; // Privileged test runner.
+        }
+        let result = workspace
+            .grep(&FsGrepParams {
+                workspace: "fixture".into(),
+                path: ".".into(),
+                pattern: "needle".into(),
+                include: vec![],
+                max_matches: 10,
+                cursor: None,
+            })
+            .unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.matches[0].path, "nested/needle.txt");
+        assert!(open_verified_directory(dir.path(), "locked").is_err());
+    }
+
+    #[test]
+    fn glob_counts_only_matches_across_large_subtrees() {
+        let (dir, mut workspace) = fixture();
+        // Stay within the per-directory cap while crossing the result cap in total.
+        for folder in ["a", "b"] {
+            let root = dir.path().join(folder);
+            fs::create_dir(&root).unwrap();
+            for n in 0..=MAX_GLOB_RESULTS / 2 {
+                File::create(root.join(n.to_string())).unwrap();
+            }
+        }
+        File::create(dir.path().join("z.match")).unwrap();
+        let result = workspace
+            .glob(&FsGlobParams {
+                workspace: "fixture".into(),
+                path: ".".into(),
+                pattern: "*.match".into(),
+                max_results: 10,
+                respect_gitignore: true,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(result.matches, ["z.match"]);
+        assert!(!result.truncated);
     }
 
     #[test]

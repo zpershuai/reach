@@ -254,7 +254,8 @@ test("schema 9 upgrade preserves scoped, empty and legacy policies without enabl
   const f = fixture();
   try {
     const empty = f.access.create("Empty", 10000).client;
-    f.store.db.exec(`ALTER TABLE client_principals DROP COLUMN all_engines_default;
+    f.store.db.exec(`ALTER TABLE oauth_tokens DROP COLUMN subject_id;
+ALTER TABLE client_principals DROP COLUMN all_engines_default;
       PRAGMA user_version=9;
       INSERT INTO oauth_clients(id,name,redirect_uris,auth_method,created_at,approved_at)
         VALUES ('app','App','[]','none',1,2), ('legacy','Legacy','[]','none',1,2);

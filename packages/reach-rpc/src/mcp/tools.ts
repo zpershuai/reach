@@ -64,7 +64,7 @@ export function deviceScopedTools(): readonly Record<string, unknown>[] {
     tool("fs.stat", "Inspect a selected Reach Engine workspace path.", object({
       workspace: string("Engine workspace name."), path: string("Workspace-relative path."),
     }, ["workspace", "path"])),
-    tool("fs.grep", "Search text in the selected Reach Engine workspace.", object({
+    tool("fs.grep", "Search literal text. Skips .git and files ignored at the search root. A truncated result without a cursor is incomplete.", object({
       workspace: string("Engine workspace name."), pattern: string("Literal text to find."), path: string("Workspace-relative search root."),
       include: { type: "array", items: { type: "string" } }, maxMatches: integer("Maximum matches to return.", 1), cursor: string("Continuation cursor."),
     }, ["workspace", "pattern"])),
@@ -89,7 +89,7 @@ export function staticDeviceScopedTools(): readonly Record<string, unknown>[] {
 export function credentialTools(withDevice: boolean) {
   const definitions = {
     request: [
-      "Request private approval for one registered operation. Present approvalUrl to the user. Never ask for a secret in chat.",
+      "Request private approval for one registered operation. For approvalDelivery=elicitation the client presents the page. Do not request a link. Otherwise present approvalUrl privately. Navigation alone grants nothing. Check status. Never ask for a secret in chat.",
       ["consumerId", "operation", "target"],
     ],
     status: ["Check an owned authorization after approval or an uncertain result.", ["authorizationId"]],

@@ -32,14 +32,16 @@ impl WorkspaceFilesystem {
         let Some(cursor) = cursor else {
             return Ok(None);
         };
-        let snapshot = self
+        let position = self
             .cursors
-            .get(cursor)
+            .iter()
+            .position(|(id, _)| id == cursor)
             .ok_or_else(|| FilesystemError::new(INVALID_CURSOR))?;
+        let snapshot = &self.cursors[position].1;
         if snapshot.method != method || snapshot.query != query {
             return Err(FilesystemError::new(INVALID_CURSOR));
         }
-        Ok(Some(self.page(cursor, size)?))
+        Ok(Some(self.page(position, size)))
     }
 
     pub(super) fn start_page(
@@ -51,12 +53,19 @@ impl WorkspaceFilesystem {
         size: usize,
         truncated: bool,
     ) -> Result<(CursorField, Option<String>, bool), FilesystemError> {
+        let len = match &field {
+            CursorField::Entries(items) => items.len(),
+            CursorField::Matches(items) => items.len(),
+        };
+        if len <= size {
+            return Ok((field, None, truncated));
+        }
         if self.cursors.len() >= MAX_CURSORS {
-            return Err(FilesystemError::new("CURSOR_LIMIT_EXCEEDED"));
+            self.cursors.pop_front();
         }
         let id = Uuid::new_v4().to_string();
-        self.cursors.insert(
-            id.clone(),
+        self.cursors.push_back((
+            id,
             CursorSnapshot {
                 workspace: workspace.to_owned(),
                 method: method.to_owned(),
@@ -65,8 +74,8 @@ impl WorkspaceFilesystem {
                 index: 0,
                 truncated,
             },
-        );
-        match self.page(&id, size)? {
+        ));
+        match self.page(self.cursors.len() - 1, size) {
             PageResult::Entries(entries, cursor, truncated) => {
                 Ok((CursorField::Entries(entries), cursor, truncated))
             }
@@ -76,15 +85,8 @@ impl WorkspaceFilesystem {
         }
     }
 
-    pub(super) fn page(
-        &mut self,
-        cursor: &str,
-        size: usize,
-    ) -> Result<PageResult, FilesystemError> {
-        let snapshot = self
-            .cursors
-            .get_mut(cursor)
-            .ok_or_else(|| FilesystemError::new(INVALID_CURSOR))?;
+    fn page(&mut self, position: usize, size: usize) -> PageResult {
+        let (cursor, snapshot) = &mut self.cursors[position];
         let base_truncated = snapshot.truncated;
         let index = snapshot.index;
         let end = index + size;
@@ -119,13 +121,11 @@ impl WorkspaceFilesystem {
             }
         };
         let (page, next, more) = result;
-        if let Some(snapshot) = self.cursors.get_mut(cursor) {
-            snapshot.index = next;
-        }
+        snapshot.index = next;
         if !more {
-            self.cursors.remove(cursor);
+            self.cursors.remove(position);
         }
-        Ok(page)
+        page
     }
 }
 pub(super) fn stable_query<T: Serialize>(params: &T) -> Result<String, FilesystemError> {

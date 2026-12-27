@@ -214,6 +214,7 @@ const migrations = [
   CREATE INDEX activity_operation_ref_ts ON activity(operation_ref, ts);`,
   `ALTER TABLE client_principals ADD COLUMN all_engines_default INTEGER NOT NULL DEFAULT 0
     CHECK (all_engines_default = 0 OR (all_engines_default = 1 AND kind = 'oauth' AND legacy_global = 0));`,
+  `ALTER TABLE oauth_tokens ADD COLUMN subject_id INTEGER REFERENCES users(id) ON DELETE SET NULL;`,
 ];
 
 /** Owns the database connection; callers close it after draining audit writes. */

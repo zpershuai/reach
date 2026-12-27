@@ -66,7 +66,7 @@ Providing Gateway URL in env and arguments fails startup. Remote HTTP is rejecte
 
 ## Sessions and heartbeats
 
-During a ready session both peers probe every 15 seconds with a 10-second Pong deadline. A forced close after 10 seconds of draining or a missed probe indicates a broken session. Check the original operation independently before opening a fresh session. Disconnect alone cannot confirm cleanup. Upgrade the Engine first because older Engines can count probes as idle activity and wait for lease expiry after a silent disconnect.
+During a ready session both peers probe every 15 seconds. The 10-second Pong deadline restarts as queued output drains on the Engine or an outstanding reply reaches the Gateway in chunks. This leaves RPC timeouts unchanged. Upgrade both peers for slow uploads. A forced close after 10 seconds of draining or a missed probe indicates a broken session. Check the original operation independently before opening a fresh session. Disconnect alone cannot confirm cleanup. Upgrade the Engine first because older Engines can count probes as idle activity and wait for lease expiry after a silent disconnect.
 
 Idle Engine only heartbeats. Controller open takes effect on the next heartbeat, then WSS connects. Default 120-second heartbeat can be lowered; selection need not be instantly ready.
 
@@ -89,6 +89,8 @@ Installed verification requires dynamic mode, mcpServers.reach and configured al
 ## File results
 
 Paths are workspace-relative; fs.edit uses oldString/newString. fs.read returns lines without the trailing newline; byte-level proof requires the actual file or disk verifier. Interpret grep/glob relative paths against the requested search root.
+
+`fs.grep` and the default `fs.glob` skip `.git` and use the search root's simple `.gitignore` patterns. The last matching rule wins. For example, `/*` followed by `!/src/` allows the root source directory. Re-include excluded parents first. Nested ignore files are unsupported. `GITIGNORE_TOO_LARGE` means the ignore file exceeds 8 MiB or its patterns exceed the matcher limit. Use `respectGitignore: false` with `fs.glob` to list ignored files. An unreadable child or a search limit can leave `truncated: true` on the last page. Narrow the search or check permissions before assuming there are no matches. At 32 unfinished queries, opening a new cursor replaces the oldest one. If it returns `INVALID_CURSOR`, restart that query without the cursor. Single-page queries preserve all cursors.
 
 There is no delete RPC; tests retain files. Check device/workspace/path before changing roots. After a committed write loses its response, inspect fs.stat/fs.read revision/content. New request IDs do not provide durable exactly-once replay guarantees.
 

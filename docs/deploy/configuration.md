@@ -27,7 +27,7 @@ Point the domain's A record to the VPS. Any AAAA record must reach the same serv
 | OAuth token | Approved application's private settings | Current policy; review legacy-global applications |
 | Engine token | Gateway env and Mac Engine env | Heartbeat authentication bound to the Engine ID |
 | session token | Gateway heartbeat response, briefly held by Engine | One WSS session; valid for 30 seconds and usable once |
-| grant ID | Gateway memory, briefly held by client | File grants bind workspace, path and write methods. Process grants bind sessionId plus execute (workspace/script/launchId) or control (processId). Both expire, currently after five minutes |
+| grant ID | Gateway memory, briefly held by client | File grants bind workspace, path and write methods. Process grants bind sessionId plus execute (workspace/script/launchId) or control (processId). Both expire after five minutes. Each Engine allows up to 4,096 active grants of each kind. Further requests for that kind return HTTP 429 |
 
 The two long-lived tokens must differ and each contain at least 32 characters. Generate 32 random bytes as 64 hexadecimal characters for each. Engine tokens accept only ASCII letters, digits and `-_.`, so hexadecimal is suitable. Production TLS must validate certificates.
 
@@ -108,7 +108,7 @@ Git ignores `.reach/`, `deploy/*.env` and the real `deploy/engines.json` registr
 | `REACH_MCP_ALLOWED_ORIGINS` | Empty | Comma-separated complete HTTP MCP Origins. Requests with Origin are denied by default; cloud clients without it work normally |
 | `REACH_MCP_SESSION_IDLE_MS` | `300000` | HTTP MCP idle expiry, closing its Engine sessions |
 | `REACH_MCP_RESPONSE_TIMEOUT_MS` | `25000` | Response budget covering body reading, queueing and execution |
-| `REACH_MCP_MAX_SESSIONS` | `128` | Total HTTP MCP sessions, including pending cleanup |
+| `REACH_MCP_MAX_SESSIONS` | `128` | Total HTTP MCP sessions including pending cleanup. Each Controller or delegated identity gets at most half this limit, rounded down with a minimum of one (64 by default). At capacity, the Gateway recycles the oldest idle OAuth session for that client. A new client can reclaim a spare idle session from a client with multiple OAuth sessions. Active requests, notification streams and pending desktop approvals are protected. If no slot is available, initialization returns HTTP 503 |
 | `REACH_MCP_MAX_QUEUE` | `16` | Per-session total of body reads, queued and running requests; returns 429 when full |
 
 Partial configuration of the three authentication variables fails startup. Authentication is mandatory on non-loopback listeners. Listening on all container interfaces does not expose VPS ports: Compose's `127.0.0.1:28787:8787` controls that boundary.
@@ -180,3 +180,23 @@ Engine chooses explicit `REACH_WORKSPACES_FILE`, then either `REACH_WORKSPACE_RO
 Example: `{"workspaces":{"docs":{"path":"/home/example/documents","process":false}}}`. Only `workspaces`, each `path` and optional `process` are accepted. Require at least one nonempty name and an existing absolute directory; unknown keys are rejected. Keep Gateway settings and credentials in private service env, never workspace JSON.
 
 File mode polls every two seconds for changed content. Unix `SIGHUP` requests immediate reload on the next loop. A fully valid file applies atomically between requests; invalid, unreadable or deleted files retain the last valid configuration and emit `WORKSPACE_RELOAD_FAILED` without content. Prefer temporary-file rename. Removing/changing roots invalidates cursors and stops affected processes; disabling execution stops processes too. After the ready refresh, clients can call `list_workspaces` again. Upgrade Gateway to 0.7.2 first, then Engine to 0.3.2 for hot reload. Old Gateways cannot revoke old grants on root replacement: use a new name instead. See [Engine](engine.md) for the complete format and behavior.
+
+## Desktop approval delivery
+
+On the Gateway, set `REACH_DESKTOP_APPROVAL` to a JSON array of unique OAuth principal and mode pairs. Leave it unset to preserve private links. Malformed pairs and duplicate principals fail startup. Example shell setting for a dedicated single-user client:
+
+```sh
+export REACH_DESKTOP_APPROVAL='[["oauth:example-client","required"]]'
+```
+
+Replace the principal with the stable ID from Clients. Keep the real setting private. The delivery policy applies to assigned `desktop/unlock` requests.
+
+With `required`, **every tool on this principal’s HTTP MCP connection** uses `2025-11-25`, the latest revision with an `initialize` handshake. A client offering an older revision must switch or disconnect. Use a dedicated principal to avoid disrupting other clients. `legacy` and `prefer` preserve negotiation of older revisions.
+
+| Mode | November HTTP with URL capability | Unsupported client or direct control |
+| --- | --- | --- |
+| legacy (default) | Private link | Private link |
+| prefer | URL prompt | Private link |
+| required | URL prompt | Unavailable before preparation |
+
+First [qualify the client](mcp.md#test-url-navigation-without-credentials), update the desktop host, verify fresh OAuth consent and confirm the same administrator is assigned. Set the response timeout for navigation consent only (default 25 seconds). Browser approval and use retain their own deadlines. To roll back a strict deployment, remove the desktop assignment first, drain pending work and verify access is denied before changing the setting. Preserve the upgraded database. A binary downgrade requires a compatible pre-upgrade backup.

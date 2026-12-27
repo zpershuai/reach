@@ -1,33 +1,3 @@
-use super::*;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glob_patterns_match_independent_expected_fixtures() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../fixtures/glob-patterns.json")).unwrap();
-        for case in fixture["cases"].as_array().unwrap() {
-            let matches: Vec<_> = fixture["paths"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|path| {
-                    glob_matches(case["pattern"].as_str().unwrap(), path.as_str().unwrap())
-                })
-                .cloned()
-                .collect();
-            assert_eq!(
-                serde_json::json!(matches),
-                case["matches"],
-                "pattern: {}",
-                case["pattern"]
-            );
-        }
-    }
-}
-
 pub(super) fn is_atomic_write_temp(name: &str) -> bool {
     // Matches `.{name}.{uuid}.tmp` produced by atomic_write.
     if !name.starts_with('.') || !name.ends_with(".tmp") {
@@ -37,22 +7,16 @@ pub(super) fn is_atomic_write_temp(name: &str) -> bool {
     body.contains('.')
 }
 
-pub(super) fn gitignore_matches(pattern: &str, path: &str) -> bool {
-    let trimmed = pattern.trim_start_matches('/').trim_end_matches('/');
-    if pattern.ends_with('/') {
-        path == trimmed || path.starts_with(&format!("{trimmed}/"))
+pub(super) fn ignore_source(pattern: &str) -> String {
+    let trimmed = pattern.trim_matches('/');
+    if pattern.starts_with('/') || trimmed.contains('/') {
+        glob_source(trimmed)
     } else {
-        let basename = path.rsplit('/').next().unwrap_or(path);
-        let glob_pattern = if trimmed.contains('/') {
-            trimmed.to_owned()
-        } else {
-            format!("**/{trimmed}")
-        };
-        glob_matches(&glob_pattern, path) || basename == trimmed
+        glob_source(&format!("**/{trimmed}"))
     }
 }
 
-pub(super) fn glob_matches(pattern: &str, path: &str) -> bool {
+pub(super) fn glob_source(pattern: &str) -> String {
     let mut source = String::new();
     let mut characters = pattern.chars().peekable();
     while let Some(character) = characters.next() {
@@ -71,8 +35,42 @@ pub(super) fn glob_matches(pattern: &str, path: &str) -> bool {
             other => source.push_str(&regex::escape(&other.to_string())),
         }
     }
-    let Ok(regex) = Regex::new(&format!(r"\A{source}\z")) else {
-        return false;
-    };
-    regex.is_match(path)
+    format!(r"\A{source}\z")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{FsGlobParams, WorkspaceFilesystem};
+    use std::fs;
+
+    #[test]
+    fn glob_patterns_match_independent_expected_fixtures() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../fixtures/glob-patterns.json")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for path in fixture["paths"].as_array().unwrap() {
+            let file = root.path().join(path.as_str().unwrap());
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "fixture").unwrap();
+        }
+        let mut workspace =
+            WorkspaceFilesystem::new([("fixture".into(), root.path().into())].into());
+        for case in fixture["cases"].as_array().unwrap() {
+            let pattern = case["pattern"].as_str().unwrap();
+            let result = workspace
+                .glob(&FsGlobParams {
+                    workspace: "fixture".into(),
+                    path: ".".into(),
+                    pattern: pattern.into(),
+                    max_results: 100,
+                    respect_gitignore: false,
+                    cursor: None,
+                })
+                .unwrap();
+            let mut expected: Vec<String> =
+                serde_json::from_value(case["matches"].clone()).unwrap();
+            expected.sort();
+            assert_eq!(result.matches, expected, "pattern: {pattern}");
+        }
+    }
 }

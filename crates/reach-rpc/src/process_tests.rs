@@ -303,6 +303,26 @@ fn gateway_execution_claim_cannot_enable_local_workspace() {
 }
 
 #[test]
+#[cfg(unix)]
+fn detached_writer_does_not_hold_session_cleanup_open() {
+    let (_temp, workspace, mut manager, params) = setup(
+        r#"
+        require('node:child_process').spawn('/bin/sleep', ['5'], {
+            detached: true, stdio: ['ignore', 'inherit', 'inherit']
+        }).unref();
+        console.log('done');
+    "#,
+    );
+    let task = manager.run(&params, &workspace).unwrap();
+    let id = task["processId"].as_str().unwrap();
+    assert_eq!(finished(&manager, id)["exitCode"], 0);
+    let start = Instant::now();
+    assert_eq!(output(&manager, id), "done\n");
+    manager.drain().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn failed_bounded_drain_retains_owned_records_until_cleanup_finishes() {
     let (_temp, workspace, mut manager, params) = setup("console.log('done')");
     let task = manager.run(&params, &workspace).unwrap();

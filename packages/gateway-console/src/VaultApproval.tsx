@@ -50,9 +50,10 @@ export function VaultApproval({ locator }: { locator: string }) {
   const { t, lang } = useT();
   const field = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
+  const retry = useRef<number | undefined>(undefined);
   const [review, setReview] = useState<Review>();
   const [reauth, setReauth] = useState(false);
-  const [result, setResult] = useState<"unknown" | "granted" | "denied" | "expired" | "unavailable">();
+  const [result, setResult] = useState<"waiting" | "unknown" | "granted" | "denied" | "expired" | "unavailable">();
   const [busy, setBusy] = useState(false);
 
   const [invalid, setInvalid] = useState(false);
@@ -61,6 +62,7 @@ export function VaultApproval({ locator }: { locator: string }) {
   }
   function exit() {
     generation.current++;
+    window.clearTimeout(retry.current);
     clear();
     setReview(undefined);
     setResult("expired");
@@ -68,7 +70,10 @@ export function VaultApproval({ locator }: { locator: string }) {
   function failure(error: unknown, submitted = false) {
     clear();
     setReview(undefined);
-    if (error instanceof ApiError && error.code === "REAUTH_REQUIRED") setReauth(true);
+    if (error instanceof ApiError && error.code === "REAUTH_REQUIRED") {
+      setResult(undefined);
+      setReauth(true);
+    }
     else if (!submitted || (error instanceof ApiError && error.code === "CREDENTIAL_NOT_FOUND"))
       setResult("unavailable");
     else setResult("unknown");
@@ -79,8 +84,19 @@ export function VaultApproval({ locator }: { locator: string }) {
     clear();
     setReview(undefined);
     try {
-      const data = await api<Review>("vault/lookup", { locator, mode });
-      if (id === generation.current) setReview(data);
+      const data = await api<Review | { state: "awaiting_navigation" }>("vault/lookup", { locator, mode });
+      if (id !== generation.current) return;
+      if ("state" in data) {
+        if (data.state !== "awaiting_navigation") return failure(data);
+        setResult("waiting");
+        // The Gateway ends this state at the original navigation deadline.
+        retry.current = window.setTimeout(() => {
+          if (id === generation.current) void lookup(mode);
+        }, 500);
+        return;
+      }
+      setResult(undefined);
+      setReview(data);
     } catch (error) {
       if (id === generation.current) failure(error);
     }
@@ -93,6 +109,7 @@ export function VaultApproval({ locator }: { locator: string }) {
     window.addEventListener("pagehide", exit);
     return () => {
       generation.current++;
+      window.clearTimeout(retry.current);
       clear();
       window.removeEventListener("pagehide", exit);
     };

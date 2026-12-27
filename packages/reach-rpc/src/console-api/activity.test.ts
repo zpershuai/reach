@@ -101,7 +101,10 @@ test("activity filters, pagination, streamed exports and daily retention share t
     assert.ok(lines.every(row => row.engineId === "engine-a"));
     writer.flush();
     assert.deepEqual(events.replay(0).filter(event => event.type === "admin.action").map(event => event.action), ["activity.export.csv", "activity.export.jsonl"]);
+    store.db.prepare("INSERT INTO clients VALUES ('stale','controller',?)").run(now - 31 * day);
     assert.equal(activity.prune(), 1);
+    assert.equal(store.db.prepare("SELECT label FROM clients WHERE label='stale'").get(), undefined);
+    assert.ok(store.db.prepare("SELECT label FROM clients WHERE label=?").get(caller.label));
     assert.equal(activity.query({ engineId: "old" }).rows.length, 0);
     assert.equal(csvCell('a\nb"c'), '"a\nb""c"');
   } finally {

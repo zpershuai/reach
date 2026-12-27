@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -17,13 +18,13 @@ const username = "owner";
 const mcpHeaders = { "content-type": "application/json", accept: "application/json, text/event-stream" };
 const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "openai-mcp", version: "1.0.0" } } };
 
-async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
+async function fixture(options: { idleMs?: number; maxSessions?: number; totp?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "reach-oauth-"));
   let now = Date.now();
   const create = () => createGateway({ logger: () => {}, now: () => now, heartbeatIntervalSeconds: 1,
     authentication: { controllerToken: "c".repeat(48), engineToken: "e".repeat(48), engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: "f".repeat(48) }],
-    mcp: { sessionIdleMs: options.idleMs },
+    mcp: { sessionIdleMs: options.idleMs, maxSessions: options.maxSessions },
     console: { dataDir: directory, publicOrigin: origin, setupToken: "setup-token", trustedProxies: [], retentionDays: 30 },
   });
   let gateway = create();
@@ -129,7 +130,8 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
     const sessionHeaders = { ...headers, "mcp-session-id": initialized.headers.get("mcp-session-id")!, "mcp-protocol-version": "2025-06-18" };
     await fetch(`${base}/mcp`, { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
     const call = (body: unknown) => fetch(`${base}/mcp`, { method: "POST", headers: sessionHeaders, body: JSON.stringify(body) });
-    return { call, tool: (name: string, deviceId = "engine-a") => call({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: { deviceId } } }) };
+    const notifications = () => fetch(`${base}/mcp`, { headers: sessionHeaders });
+    return { call, notifications, tool: (name: string, deviceId = "engine-a") => call({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: { deviceId } } }) };
   };
   const restart = async () => {
     await new Promise<void>(resolve => gateway.close(() => resolve()));
@@ -140,9 +142,102 @@ async function fixture(options: { idleMs?: number; totp?: boolean } = {}) {
     assert.ok(address && typeof address === "object");
     base = `http://127.0.0.1:${address.port}`;
   };
-  return { get base() { return base; }, get gateway() { return gateway; }, restart, recoveryCode, consoleCall, form, register, approve, grant, engine, ownerStatus, waitFor, mcp, advance: (ms: number) => { now += ms; },
+  return { directory, get base() { return base; }, get gateway() { return gateway; }, restart, recoveryCode, consoleCall, form, register, approve, grant, engine, ownerStatus, waitFor, mcp, advance: (ms: number) => { now += ms; },
     close: async () => { for (const socket of sockets) socket.terminate(); await new Promise<void>(resolve => gateway.close(() => resolve())); rmSync(directory, { recursive: true, force: true }); } };
 }
+
+test("a full OAuth pool recycles idle transports and leaves room for a different client", async () => {
+  const f = await fixture({ totp: false, maxSessions: 2 });
+  try {
+    const token = (await f.grant((await f.register()).client_id)).access_token;
+    const other = (await f.grant((await f.register()).client_id)).access_token;
+    const first = await f.mcp(token);
+    await first.tool("pick_device");
+    await f.engine();
+    const second = await f.mcp(token);
+    const third = await f.mcp(token);
+    const ping = { jsonrpc: "2.0", id: 3, method: "ping" };
+    assert.equal((await first.call(ping)).status, 404);
+    const newcomer = await f.mcp(other);
+    assert.equal((await second.call(ping)).status, 404);
+    assert.equal((await third.call(ping)).status, 200);
+    assert.equal((await newcomer.call(ping)).status, 200);
+    assert.equal((await f.ownerStatus()).status, "ready");
+  } finally { await f.close(); }
+});
+
+test("capacity pressure leaves an attached OAuth notification stream usable", async () => {
+  const f = await fixture({ totp: false, maxSessions: 1 });
+  try {
+    const token = (await f.grant((await f.register()).client_id)).access_token;
+    const session = await f.mcp(token);
+    const stream = await session.notifications();
+    assert.equal(stream.status, 200);
+    try {
+      const response = await fetch(`${f.base}/mcp`, { method: "POST",
+        headers: { ...mcpHeaders, authorization: `Bearer ${token}` }, body: JSON.stringify(initialize) });
+      assert.equal(response.status, 503);
+      assert.equal((await session.call({ jsonrpc: "2.0", id: 3, method: "ping" })).status, 200);
+    } finally { await stream.body?.cancel(); }
+  } finally { await f.close(); }
+});
+
+test("OAuth accepts long state through approval and rejects oversized forms before consent", async () => {
+  const f = await fixture({ totp: false });
+  try {
+    const { client_id } = await f.register();
+    const authorize = (state: string) => {
+      const query = new URLSearchParams({ response_type: "code", client_id, redirect_uri: redirectUri, state,
+        code_challenge: "a".repeat(43), code_challenge_method: "S256" });
+      return fetch(`${f.base}/oauth/authorize?${query}`, { redirect: "manual" });
+    };
+    const state = "s".repeat(3000);
+    const page = await authorize(state);
+    const request = /name="request" value="([^"]+)"/.exec(await page.text())![1];
+    const approved = await f.form("/oauth/authorize", { request, password, decision: "approve" }, { origin });
+    const callback = new URL(approved.headers.get("location")!);
+    assert.ok(callback.searchParams.get("code"));
+    assert.equal(callback.searchParams.get("state"), state);
+    const oversized = await authorize("s".repeat(13000));
+    assert.equal(oversized.status, 400);
+    assert.equal((await oversized.json() as { error: string }).error, "invalid_request");
+    const malformed = await f.form("/oauth/token", { grant_type: "authorization_code" },
+      { authorization: "Basic " + Buffer.from("client:%").toString("base64") });
+    assert.equal(malformed.status, 401);
+    assert.equal((await malformed.json() as { error: string }).error, "invalid_client");
+  } finally { await f.close(); }
+});
+
+test("OAuth binds fresh consent and refresh to the verified account without inferring legacy identities", async () => {
+  const f = await fixture({ totp: false });
+  const db = new DatabaseSync(join(f.directory, "reach.db"));
+  try {
+    const app = await f.register();
+    const client_id = app.client_id;
+    const tokens = await f.grant(client_id);
+    const rows = () => db.prepare("SELECT DISTINCT family,subject_id FROM oauth_tokens WHERE used_at IS NULL").all();
+    const family = rows()[0].family;
+    assert.equal(rows()[0].subject_id, 1);
+    const refresh = async (refresh_token: string) => {
+      const result = await f.form("/oauth/token", { grant_type: "refresh_token", client_id, refresh_token });
+      assert.equal(result.status, 200);
+      return await result.json() as Record<string, string>;
+    };
+    const next = await refresh(tokens.refresh_token);
+    assert.deepEqual(rows().map(r => ({ ...r })), [{ family, subject_id: 1 }]);
+    for (const response of [tokens, next])
+      assert.deepEqual(Object.keys(response).sort(), ["access_token", "expires_in", "refresh_token", "scope", "token_type"]);
+    db.exec("UPDATE oauth_tokens SET subject_id=NULL");
+    const legacy = await refresh(next.refresh_token);
+    assert.equal(rows()[0].subject_id, null);
+    assert.equal((await (await f.mcp(legacy.access_token)).tool("list_devices")).status, 200);
+
+    db.prepare(`INSERT INTO credential_assignments(principal_id,engine_id,consumer_id,operation,target,revision,key_id,approver_id)
+      VALUES (?, 'engine-a','desktop','unlock','lab','fixture','fixture',1)`).run("oauth:" + client_id);
+    await f.grant(client_id);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM credential_assignments").get()!.n, 0);
+  } finally { db.close(); await f.close(); }
+});
 
 test("ChatGPT-style OAuth flow discovers, registers, approves and calls MCP with rotating tokens", async () => {
   const f = await fixture();

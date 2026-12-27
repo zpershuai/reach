@@ -2,7 +2,8 @@ import { createHash, randomBytes, type KeyObject } from "node:crypto";
 import { z } from "zod";
 import { Attempt, currentAttempt, newRef, type Execution } from "./mcp/rpc-diagnostics.js";
 import { VaultAudit } from "./console-api/vault-audit.js";
-import type { Assignment, CredentialPolicy } from "./console-api/credential-policy.js";
+import { navigation } from "./mcp/elicitation.js";
+import type { Assignment, CredentialPolicy, DesktopDelivery } from "./console-api/credential-policy.js";
 import type { CallerContext, GatewayEvents } from "./console-api/events.js";
 import {
   CredentialFailure,
@@ -22,6 +23,7 @@ import { binding, signCommand } from "./credential-signing.js";
 export const DESKTOP_TEST_MS = 30 * 60 * 1000;
 export type PublicResult = Record<string, unknown>;
 export interface CredentialRoute {
+  grant?: import("./console-api/oauth.js").GrantBinding;
   principalId: string;
   engineId: string;
   sessionId: string;
@@ -38,6 +40,8 @@ export interface CredentialAccess {
 }
 type Phase = "preparing" | "requested" | "depositing" | "denied" | "invoking" | "cancelling" | Receipt["state"];
 interface Entry {
+  elicited: boolean;
+  awaitingNavigation: boolean;
   operationRef: string;
   assignment: Assignment;
   route: CredentialRoute;
@@ -96,6 +100,7 @@ export class CredentialCoordinator {
     private now = Date.now,
     private events?: GatewayEvents,
     private readonly desktopTestEngine?: string,
+    private readonly delivery: ReadonlyMap<string, DesktopDelivery> = new Map(),
   ) {
     this.timer = setInterval(() => this.sweep(), 1000);
     this.timer.unref();
@@ -132,6 +137,7 @@ export class CredentialCoordinator {
     return (
       this.entries.get(e.scope.authorizationId) === e &&
       e.route.current() &&
+      (!e.elicited || e.route.grant?.active() === true) &&
       this.policy.find(e.assignment)?.id === e.assignment.id
     );
   }
@@ -212,6 +218,9 @@ export class CredentialCoordinator {
       .parse(input);
     const e = this.pending(locator, actor);
     if (!e || (mode === "save" && !e.canSave) || (mode === "reuse" && !e.record)) return;
+    // A browser can arrive before the client's navigation response. Never mint
+    // a review revision or expose the target until the user has accepted.
+    if (e.awaitingNavigation) return { state: "awaiting_navigation" as const };
     const scope: Scope = {
       ...e.scope,
       mode,
@@ -249,7 +258,7 @@ export class CredentialCoordinator {
       ])
       .parse(input);
     const e = this.pending(decision.locator, actor);
-    if (!e || e.review?.revision !== decision.revision || this.now() >= e.review.scope.useUntil) return;
+    if (!e || e.awaitingNavigation || e.review?.revision !== decision.revision || this.now() >= e.review.scope.useUntil) return;
     const { scope } = e.review;
     if (
       decision.action === "approve" &&
@@ -314,6 +323,12 @@ export class CredentialCoordinator {
     const { engineId, principalId, policyRevision, sessionId } = route;
     const assignment = this.policy.find({ ...params, principalId, engineId });
     if (!assignment || !route.current()) return { error: "PERMISSION_DENIED" };
+    const mode = params.consumerId === "desktop" && params.operation === "unlock"
+      ? this.delivery.get(principalId) ?? "legacy" : "legacy";
+    const navigate = mode === "legacy" ? undefined : navigation.getStore();
+    if (mode === "required" && !navigate) return unavailable();
+    if (navigate && (!route.grant || route.grant.subject !== assignment.approverId || !route.grant.active()))
+      return unavailable();
     const times = (this.starts.get(principalId) ?? []).filter((t) => t > this.now() - 60000);
     const all = [...this.entries.values()];
     const active = all.filter((e) => !terminal.has(e.phase));
@@ -357,6 +372,8 @@ export class CredentialCoordinator {
       retainUntil: 0,
     };
     const e: Entry = {
+      elicited: !!navigate,
+      awaitingNavigation: !!navigate,
       operationRef: newRef(),
       assignment,
       route,
@@ -381,16 +398,29 @@ export class CredentialCoordinator {
         createHash("sha256").update(Buffer.from(prep.recipient, "hex")).digest("hex") !== keyId
       )
         throw new Error();
-      e.canSave = prep.canSave;
-      e.record = prep.record;
+      e.canSave = !navigate && prep.canSave;
+      e.record = navigate ? undefined : prep.record;
       e.recipient = prep.recipient;
       e.scope = { ...scope, challenge: prep.challenge };
       e.phase = "requested";
-      return { ...this.view(e), approvalUrl: this.origin + "/console/#vault/" + e.locator };
+      const approvalUrl = this.origin + "/console/#vault/" + e.locator;
+      if (!navigate) return { ...this.view(e), approvalUrl };
+      const destination = new URL(approvalUrl);
+      if (destination.protocol !== "https:" || destination.origin !== this.origin ||
+          destination.href !== approvalUrl || destination.pathname !== "/console/" ||
+          destination.hash !== "#vault/" + e.locator || !token.safeParse(e.locator).success)
+        throw new Error();
+      const live = () => e.phase === "requested" && this.now() < expiresAt && this.current(e);
+      if (!live() || !await navigate(approvalUrl, expiresAt, live) || !live()) throw new Error();
+      e.awaitingNavigation = false;
+      return { authorizationId: scope.authorizationId, state: "requested", expiresAt, approvalDelivery: "elicitation" };
     } catch (cause) {
       if (attempt) attempt.privateReason = cause instanceof CredentialFailure ? cause.code : "VAULT_UNCONFIRMED";
-      this.entries.delete(scope.authorizationId);
-      this.revoke(e);
+      // A competing cancellation or invalidation already owns cleanup.
+      if (this.entries.get(scope.authorizationId) === e && (e.phase === "requested" || e.phase === "preparing" || e.phase === "expired")) {
+        this.entries.delete(scope.authorizationId);
+        this.revoke(e);
+      }
       return unavailable();
     }
   }
@@ -434,6 +464,8 @@ export class CredentialCoordinator {
     if (
       !e ||
       e.route.principalId !== route.principalId ||
+      (e.elicited && (!route.grant || route.grant.family !== e.route.grant?.family ||
+        route.grant.subject !== e.scope.approverId || !route.grant.active())) ||
       e.route.engineId !== route.engineId ||
       e.route.sessionId !== route.sessionId ||
       e.route.policyRevision !== route.policyRevision ||
