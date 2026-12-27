@@ -98,6 +98,7 @@ export class McpServer {
         if (fresh.status !== "ready" || fresh.sessionId !== selected.session.sessionId || !fresh.credentialVault) {
           selected.session.credentialVault = false;
           this.pendingToolListChange = true;
+          if (action !== "request" && fresh.status === "none" && fresh.closureReason) return toolError("SESSION_EXPIRED");
           return toolError("CREDENTIAL_UNAVAILABLE");
         }
         selected.session = fresh;
@@ -275,6 +276,7 @@ export class McpServer {
       const observing = method.startsWith("process.") && method !== "process.run";
       if (observing) {
         const status = await this.selected.gateway.status();
+        if (status.status === "none" && status.closureReason) return toolError("SESSION_EXPIRED");
         if (status.status !== "ready" || status.sessionId !== this.selected.session.sessionId) return toolError("PROCESS_NOT_FOUND: Owner session is no longer active");
       }
       const selected = observing ? this.selected : await this.selectDevice(this.selected.device.id, this.config.toolMode === "dynamic");

@@ -27,7 +27,7 @@ const MAX_BODY = 64 * 1024;
 
 export interface McpHttpOptions {
   approvalOrigin?: string;
-  pendingDesktop?: (principal: string) => boolean;
+  pendingDesktop?: (principal: string, sessionId: string) => boolean;
   desktopIdleMs?: number;
   authorization?: ClientAuthorization;
   events?: GatewayEvents;
@@ -175,7 +175,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   const idleExpired = (session: HttpSession) => {
     const elapsed = Date.now() - session.lastUsed;
     return elapsed >= idleMs &&
-      (elapsed >= (options.desktopIdleMs ?? idleMs) || !options.pendingDesktop?.(session.principal));
+      (elapsed >= (options.desktopIdleMs ?? idleMs) || !options.pendingDesktop?.(session.principal, session.id));
   };
   const sessions = new Map<string, HttpSession>();
   const retired = new Set<HttpSession>();
@@ -273,7 +273,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
     for (const { principal: id } of sessions.values()) live.set(id, (live.get(id) ?? 0) + 1);
     for (const session of sessions.values()) {
       if (!session.pool || session.queued || session.reading || session.pending || session.notifications.attached
-        || options.pendingDesktop?.(session.principal)) continue;
+        || options.pendingDesktop?.(session.principal, session.id)) continue;
       if (session.principal === principal) {
         if (!own || session.lastUsed < own.lastUsed) own = session;
       } else if (!live.has(principal) && live.get(session.principal)! > 1 && (!spare || session.lastUsed < spare.lastUsed)) spare = session;

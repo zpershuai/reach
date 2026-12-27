@@ -134,11 +134,11 @@ Timeouts are positive integer seconds. Raising Engine limits does not raise Gate
 
 See [mcp.md](mcp.md) for all MCP environment variables.
 
-### Optional 30-minute desktop test
+### Desktop approval wait
 
-Set `REACH_DESKTOP_TEST_ENGINE=desktop-lab` on both Gateway and the Linux Vault, replacing the example with the test Engine ID. Set `REACH_LEASE_SECS=1800`, `REACH_IDLE_SECS=1800` and `REACH_PROCESS_MAX_RUNTIME_MS=1800000` on that Engine. These session and process limits apply to the whole device. Use a desktop consumer built with `--features desktop-test-window`, verify and register its new executable digest, and start the watch with `timeoutMs=1800000`.
+Desktop unlocks can wait up to 30 minutes from creation. Gateway renews the original session with 60 seconds left on its lease and caps the final renewal at the request deadline. Polls never move the deadline. Cancellation, lost authority or loss of the original session stops renewal. The ordinary one-time use window remains at most 55 seconds from review.
 
-Only a one-time `desktop/unlock` grant gets the longer use window. Approval and use share the original request deadline, capped by the Engine lease. Check that the approval page shows this deadline. No status check extends it. After testing, restore the original configuration, consumer and registered digest together.
+Before upgrading Gateway, verify that Linux Vault accepts 30-minute pending desktop requests. Older Vaults only support this with `REACH_DESKTOP_TEST_ENGINE` for a designated device. Prefer updating Vault. Allow enough `REACH_PROCESS_MAX_RUNTIME_MS` and watch `timeoutMs` for the wait plus preflight. The default device lease and idle limits can stay unchanged.
 
 ## Domain and authentication boundaries
 
@@ -183,12 +183,12 @@ File mode polls every two seconds for changed content. Unix `SIGHUP` requests im
 
 ## Desktop approval delivery
 
-Gateway `0.13.0` selects the desktop approval interface from the standard capabilities of each connection. No mode setting is needed. The Gateway ignores the former `REACH_DESKTOP_APPROVAL` variable. Remove it from deployment settings when convenient. Update the desktop host to recognize all three link-free receipts before upgrading. Existing assignments remain in effect. OAuth grants must be bound to the designated administrator. Restrict desktop assignments to verified single-user clients.
+Gateway `0.14.0` selects the desktop approval interface from the standard capabilities of each connection. No mode setting is needed. The Gateway ignores the former `REACH_DESKTOP_APPROVAL` variable. Remove it from deployment settings when convenient. Update the desktop host to recognize all three receipts and the fixed approvals page before upgrading. Existing assignments remain in effect. OAuth grants must be bound to the designated administrator. Restrict desktop assignments to verified single-user clients.
 
 | First matching capability | Approval interface |
 | --- | --- |
 | HTTP MCP Apps with HTML support | In-chat card opens Approvals in the console |
 | Bound OAuth session using 2025-11-25 with URL capability | Native URL prompt |
-| Other authorized paths including bundled stdio and direct control | Open Approvals in Reach Console manually |
+| Other authorized paths including bundled stdio and direct control | Agent displays the fixed Approvals page link |
 
 All paths require a recently authenticated designated administrator and explicit approval for one use without saving. No second prompt or link follows declined or interrupted navigation. If rendering fails, review the same card request in the inbox. [Qualify the client](mcp.md#test-url-navigation-without-credentials) before use. Before downgrading, remove desktop assignments, drain outstanding requests and review the older policy.

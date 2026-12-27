@@ -43,6 +43,7 @@ export class EngineSessionState {
   private previousStatus = "none";
   /** Last Engine-reported or observed closure reason, kept for session status. */
   public lastClosureReason: string | undefined;
+  public lastExpiredSessionId: string | undefined;
   /** Last workspace metadata from any ready session; grant revocation diffs against it. */
   public advertised: { workspaces: string[]; processWorkspaces?: string[]; workspaceGenerations?: Record<string, string> } | undefined;
   public leaseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -127,14 +128,16 @@ export class EngineSessionState {
     return { statusCode: 200 as const, payload: { status: "none" } };
   };
 
-  public renewSession = () => {
+  public renewSession = (deadline = Infinity) => {
     const session = this.liveSession;
     if (!session || !session.ready || session.closed || session.socket.readyState !== WebSocket.OPEN) {
       return { statusCode: 409 as const, payload: { error: "no session" } };
     }
-    // A renewal always re-bases on the present moment and is capped by the
-    // Gateway policy maximum (the lease length). It cannot extend the lease.
-    const leaseExpiresAt = this.now() + this.sessionLeaseMs;
+    const now = this.now();
+    if (session.leaseExpiresAt <= now || deadline <= now)
+      return { statusCode: 409 as const, payload: { error: "session expired" } };
+    // A shorter approval must not shorten an independently renewed lease.
+    const leaseExpiresAt = Math.max(session.leaseExpiresAt, Math.min(deadline, now + this.sessionLeaseMs));
     session.leaseExpiresAt = leaseExpiresAt;
     try {
       session.socket.send(JSON.stringify({
@@ -154,7 +157,10 @@ export class EngineSessionState {
     return { statusCode: 200 as const, payload: { sessionId: session.sessionId, leaseExpiresAt: isoDate(leaseExpiresAt) } };
   };
 
-  public sessionLimitReached = () => {
+  public sessionLimitReached = (reason: "lease_expired" | "idle_timeout" = "lease_expired") => {
+    if (!this.liveSession || this.liveSession.closed) return;
+    this.lastClosureReason = reason;
+    this.lastExpiredSessionId = this.liveSession.sessionId;
     this.closeLiveSession(1008, "session limit exceeded");
   };
 

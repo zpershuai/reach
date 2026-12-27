@@ -1,4 +1,4 @@
-import { CredentialCoordinator, DESKTOP_TEST_MS } from "./credential-coordinator.js";
+import { CredentialCoordinator, DESKTOP_WAIT_MS } from "./credential-coordinator.js";
 import { CredentialPolicy } from "./console-api/credential-policy.js";
 import { CredentialFailure, negotiateCredentials } from "./credential-contract.js";
 import { Attempt, currentAttempt, httpFailure, reference } from "./mcp/rpc-diagnostics.js";
@@ -154,10 +154,6 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   }
   const registry = new EngineRegistry((registration, verifyEngineToken) => createEngineGateway({
     ...options,
-    ...(options.desktopTestEngine === registration.id ? {
-      sessionDurationMs: options.sessionDurationMs ?? DESKTOP_TEST_MS,
-      sessionIdleMs: options.sessionIdleMs ?? DESKTOP_TEST_MS,
-    } : {}),
     events,
     authentication: authentication ? { controllerToken: authentication.controllerToken, engineId: registration.id } : undefined,
   }, verifyEngineToken,
@@ -193,9 +189,9 @@ export function createGateway(options: GatewayOptions = {}): GatewayServer {
   const vault=credentialPolicy ? new CredentialCoordinator(credentialPolicy,options.credentialSigningKey!,options.console!.publicOrigin,options.now,events,options.desktopTestEngine) : undefined;
   const authorization = new ClientAuthorization(access, authentication?.controllerToken, token => (oauth ?? options.mcp?.oauth)?.verify(token), events, options.logger, vault);
   const mcp = createMcpHttpHandler(registry.apis, authentication?.controllerToken, {
-    ...options.mcp, desktopIdleMs: DESKTOP_TEST_MS,
+    ...options.mcp, desktopIdleMs: DESKTOP_WAIT_MS,
     approvalOrigin: vault ? options.console?.publicOrigin : undefined,
-    pendingDesktop: principal => vault?.pendingDesktop(principal) ?? false,
+    pendingDesktop: (principal, sessionId) => vault?.pendingDesktop(principal, sessionId) ?? false,
     events, oauth: oauth ?? options.mcp?.oauth, authorization,
   }, isLoopback);
   const unsubscribeAccess = access?.subscribe(change => {
@@ -596,7 +592,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       state.idleTimer = setTimeout(() => {
         if (state.liveSession !== session || session.closed) return;
         if (forwarder.pendingRpcs.size > 0) state.resetIdleTimer?.();
-        else state.sessionLimitReached();
+        else state.sessionLimitReached("idle_timeout");
       }, sessionIdleMs);
     };
     state.resetIdleTimer();
@@ -741,6 +737,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
         session.closed = true;
         state.sessionWanted = false;
         state.lastClosureReason = reason;
+        if (reason === "lease_expired" || reason === "idle_timeout") state.lastExpiredSessionId = session.sessionId;
         state.notify();
         logger(`Reach session closed by engine: ${reason}`);
         if (state.leaseTimer) clearTimeout(state.leaseTimer);
@@ -819,7 +816,8 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       const result = openSession(sessionId, caller);
       return { ...result, payload: { ...result.payload, ...(result.statusCode === 200 ? { sessionId: state.wantedSessionId } : {}) } };
     },
-    renew: (sessionId) => binding(sessionId) ? state.renewSession() : mismatch(),
+    renew: (sessionId, deadline) => binding(sessionId) ? state.renewSession(deadline) : mismatch(),
+    expired: sessionId => sessionId === state.lastExpiredSessionId,
     close: (sessionId) => binding(sessionId) ? state.requestClose() : mismatch(),
     grant: (sessionId, workspace, path, method, authority) => {
       if (sessionId && !binding(sessionId)) return mismatch();

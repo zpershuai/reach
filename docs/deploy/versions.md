@@ -2,7 +2,9 @@
 
 English | [简体中文](versions_cn.md)
 
-MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.1`, Gateway `0.13.0` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.1`, Gateway `0.14.0` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+
+Gateway `0.14.0` renews pending desktop sessions for up to 30 minutes, returns a fixed console inbox link and distinguishes Engine session timeouts. Check the Linux Vault wait limit before upgrading.
 
 Gateway `0.13.0` automatically selects an MCP Apps card, native URL prompt or console inbox for desktop unlocks. Desktop hosts need support for link-free receipts.
 
@@ -47,7 +49,7 @@ All components use reach-rpc/1.0; optional additions are ignored by older compon
 
 | Combination | Status | Limits/result |
 | --- | --- | --- |
-| Gateway 0.13.0 + Engine 0.6.1 + stdio MCP 0.6.1 | Current | Configure a skill directory and grant access. Select a device and refresh the tool list. HTTP MCP ships with Gateway. |
+| Gateway 0.14.0 + Engine 0.6.1 + stdio MCP 0.6.1 | Current | Configure a skill directory and grant access. Select a device and refresh the tool list. HTTP MCP ships with Gateway. |
 | Gateway 0.7.x + Engine 0.3.x | Supported | Dynamic workspaces, generation revocation, execution metadata |
 | Gateway 0.7.x + Engine 0.2.x | Supported with reduction | File operations work; no generations, grants revoked only on removal, no JSON hot reload |
 | Gateway 0.5–0.6 + Engine 0.3.x | Compatible, discouraged | File operations work; same-name root replacement leaves old grants up to five minutes. Upgrade Gateway first |
@@ -85,7 +87,7 @@ Example:
 {
   "mcpVersion": "0.6.1",
   "deviceId": "engine-a",
-  "gatewayVersion": "0.13.0",
+  "gatewayVersion": "0.14.0",
   "engineVersion": "0.6.1"
 }
 ```
@@ -99,7 +101,7 @@ engineVersion is last reported, not current online proof. After Gateway restart 
 For a changed Gateway/MCP package, for example:
 
 ```bash
-npm --prefix packages/reach-rpc version 0.13.0 --no-git-tag-version
+npm --prefix packages/reach-rpc version 0.14.0 --no-git-tag-version
 npm --prefix packages/grok-bot-mcp-connector version 0.6.1 --no-git-tag-version
 ```
 

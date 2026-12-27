@@ -10,13 +10,18 @@ export function supportsApp(capabilities: object) {
   return record(ui) && Array.isArray(ui.mimeTypes) && ui.mimeTypes.includes(mimeType);
 }
 
-// This resource is cacheable across requests. The only destination is the
-// authenticated inbox. Never insert a review locator, request ID or tool input.
-export function approvalCard(origin?: string) {
+// Never insert a review locator, request ID or tool input in this public destination.
+export function approvalsPage(origin?: string) {
   if (!origin) return;
   let url: URL;
   try { url = new URL("/console/approvals", origin); } catch { return; }
   if (url.protocol !== "https:" || url.origin !== origin || url.href !== origin + "/console/approvals") return;
+  return url.href;
+}
+
+export function approvalCard(origin?: string) {
+  const inbox = approvalsPage(origin);
+  if (!inbox) return;
   const text = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -38,7 +43,7 @@ const zh = navigator.language.toLowerCase().startsWith("zh");
 const tr = (en,cn) => zh ? cn : en;
 document.documentElement.lang = zh ? "zh" : "en";
 const button = el("button"), state = el("#state");
-const inbox = ${JSON.stringify(url.href).replaceAll("<", "\\u003c")};
+const inbox = ${JSON.stringify(inbox).replaceAll("<", "\\u003c")};
 let ready = false, expires = 0, timer;
 const fallback = tr("Open Reach Console → Approvals to review this request.", "请到 Reach 控制台的「待审批」中核对申请。");
 function stop() {

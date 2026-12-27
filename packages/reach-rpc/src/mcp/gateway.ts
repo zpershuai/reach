@@ -14,6 +14,7 @@ export interface ReadySession {
 }
 
 export interface SessionStatus extends ReadySession {
+  closureReason?: string;
   status: string;
 }
 
@@ -209,6 +210,7 @@ export class HttpGatewayClient implements GatewayClient {
     if (typeof reply.status !== "string") throw new Error("Gateway returned no session status");
     return {
       status: reply.status,
+      ...(reply.closureReason === "lease_expired" || reply.closureReason === "idle_timeout" ? { closureReason: reply.closureReason } : {}),
       ...(reply.credentialVault===true?{credentialVault:true}:{}),
       methods: Array.isArray(reply.methods) ? reply.methods.filter((v): v is string => typeof v === "string") : undefined,
       workspaces: Array.isArray(reply.workspaces) ? reply.workspaces.filter((v): v is string => typeof v === "string") : undefined,

@@ -2,6 +2,7 @@ import { createHash, randomBytes, type KeyObject } from "node:crypto";
 import { z } from "zod";
 import { Attempt, currentAttempt, newRef, type Execution } from "./mcp/rpc-diagnostics.js";
 import { VaultAudit } from "./console-api/vault-audit.js";
+import { approvalsPage } from "./mcp/approval-card.js";
 import { navigation } from "./mcp/elicitation.js";
 import { noteRejection, type Rejection } from "./mcp/elicitation-diagnostics.js";
 import type { Assignment, CredentialPolicy } from "./console-api/credential-policy.js";
@@ -21,7 +22,7 @@ import {
 } from "./credential-contract.js";
 import { binding, signCommand } from "./credential-signing.js";
 
-export const DESKTOP_TEST_MS = 30 * 60 * 1000;
+export const DESKTOP_WAIT_MS = 30 * 60 * 1000;
 export type PublicResult = Record<string, unknown>;
 export interface CredentialRoute {
   grant?: import("./console-api/oauth.js").GrantBinding;
@@ -30,7 +31,7 @@ export interface CredentialRoute {
   sessionId: string;
   policyRevision: number;
   lease: number;
-  renewLease?(): number;
+  renewLease?(deadline: number): number;
   caller: CallerContext;
   current(): boolean;
   forward(method: CredentialMethod, params: unknown, deadline?: number): Promise<unknown>;
@@ -63,6 +64,7 @@ const random = () => randomBytes(32).toString("hex");
 const unavailable = () => ({ error: "CREDENTIAL_UNAVAILABLE" });
 const missing = () => ({ error: "CREDENTIAL_NOT_FOUND" });
 const terminal = new Set<Phase>(["consumed", "denied", "expired", "cancelled"]);
+const isDesktop = (s: Pick<Scope, "consumerId" | "operation">) => s.consumerId === "desktop" && s.operation === "unlock";
 const useScope = (e: Entry) => e.scope.useUntil || e.scope.expiresAt;
 
 function observedExecution(action: Action, result: PublicResult, attempt: Attempt): Execution {
@@ -123,13 +125,13 @@ export class CredentialCoordinator {
       );
   }
   private desktopTest(scope: Pick<Scope, "engineId" | "consumerId" | "operation">) {
-    return scope.engineId === this.desktopTestEngine && scope.consumerId === "desktop" && scope.operation === "unlock";
+    return scope.engineId === this.desktopTestEngine && isDesktop(scope);
   }
   // A late MCP status call still has to prove the same principal and Engine session.
-  pendingDesktop(principalId: string) {
-    if (!this.desktopTestEngine) return false;
+  pendingDesktop(principalId: string, sessionId?: string) {
     for (const e of this.entries.values()) {
-      if (e.scope.principalId === principalId && this.desktopTest(e.scope) &&
+      if (e.scope.principalId === principalId && isDesktop(e.scope) &&
+          (!sessionId || sessionId === e.route.caller.mcpSessionId) &&
           !terminal.has(e.phase) && this.now() < useScope(e)) return true;
     }
     return false;
@@ -151,7 +153,19 @@ export class CredentialCoordinator {
         this.entries.delete(id);
         continue;
       }
-      const receiptMs = this.desktopTest(e.scope) ? DESKTOP_TEST_MS : 30000;
+      // Only the original, still-authorized session may wait beyond its first lease.
+      if ((e.phase === "requested" || (e.phase === "granted" && this.desktopTest(e.scope))) &&
+          isDesktop(e.scope) && e.route.renewLease && e.route.lease < useScope(e) &&
+          this.now() < useScope(e) && e.route.lease <= this.now() + 60_000) {
+        const lease = e.route.renewLease(useScope(e));
+        if (!(lease > this.now())) {
+          this.entries.delete(id);
+          this.revoke(e);
+          continue;
+        }
+        e.route.lease = lease;
+      }
+      const receiptMs = this.desktopTest(e.scope) ? DESKTOP_WAIT_MS : 30000;
       if (!terminal.has(e.phase) && this.now() >= useScope(e) + (e.phase === "claimed" ? receiptMs : 0)) {
         e.handle = undefined;
         e.phase = e.invoked ? "unknown" : "expired";
@@ -333,7 +347,7 @@ export class CredentialCoordinator {
     const { engineId, principalId, policyRevision, sessionId } = route;
     const assignment = this.policy.find({ ...params, principalId, engineId });
     if (!assignment || !route.current()) return { error: "PERMISSION_DENIED" };
-    const desktop = params.consumerId === "desktop" && params.operation === "unlock";
+    const desktop = isDesktop(params);
     const grantBound = desktop && principalId.startsWith("oauth:");
     const reject = (reason: Rejection) => {
       if (desktop) noteRejection(reason);
@@ -366,12 +380,12 @@ export class CredentialCoordinator {
         this.entries.delete(old.scope.authorizationId);
     }
     const { revision, keyId, approverId } = assignment;
-    const test = this.desktopTest(assignment);
-    // Refresh once before signing. Status, approval and invoke never move the deadline.
-    if (test && route.renewLease) route.lease = route.renewLease();
-    const windowMs = test ? DESKTOP_TEST_MS : 300000;
-    const expiresAt = Math.min(route.lease, this.now() + windowMs);
-    if (!(expiresAt > this.now())) return reject("lease_expired");
+    const windowMs = desktop ? DESKTOP_WAIT_MS : 300000;
+    const deadline = this.now() + windowMs;
+    const renew = desktop ? route.renewLease : undefined;
+    if (renew) route.lease = renew(deadline);
+    if (!(route.lease > this.now())) return reject("lease_expired");
+    const expiresAt = renew ? deadline : Math.min(route.lease, deadline);
     const scope: Scope = {
       engineId,
       principalId,
@@ -420,7 +434,12 @@ export class CredentialCoordinator {
       e.recipient = prep.recipient;
       e.scope = { ...scope, challenge: prep.challenge };
       e.phase = "requested";
-      if (e.inInbox) return { authorizationId: scope.authorizationId, state: "requested", expiresAt, approvalDelivery: "console" };
+      if (e.inInbox) {
+        failure = "approval_origin_invalid";
+        const approvalsUrl = approvalsPage(this.origin);
+        if (!approvalsUrl) throw new Error();
+        return { authorizationId: scope.authorizationId, state: "requested", expiresAt, approvalDelivery: "console", approvalsUrl };
+      }
       const approvalUrl = this.origin + "/console/#vault/" + e.locator;
       if (!navigate) return { ...this.view(e), approvalUrl };
       failure = "approval_origin_invalid";

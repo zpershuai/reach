@@ -11,6 +11,7 @@ export function toolError(message: string): Record<string, unknown> {
 const EXPLANATIONS: Record<string, string> = {
   FILE_NOT_FOUND: "The path does not exist in this workspace.",
   REVISION_CONFLICT: "The file changed. Read it again and use the new revision as ifMatch.",
+  SESSION_EXPIRED: "The original Engine session timed out. Stop waiting and do not replay the request.",
   SESSION_CLOSED: "The Engine session closed. Connect again before continuing.",
   DEADLINE_EXCEEDED: "The operation exceeded its time budget.",
   PERMISSION_DENIED: "The workspace or path is not authorized for this operation.",
@@ -51,6 +52,7 @@ export function projectToolResult(a: Attempt, result: Record<string, unknown>, p
     "CREDENTIAL_UNAVAILABLE",
     "CREDENTIAL_NOT_FOUND",
     "CREDENTIAL_LIMIT",
+    "SESSION_EXPIRED",
   ].includes(code)
     ? code
     : "CREDENTIAL_UNAVAILABLE";
