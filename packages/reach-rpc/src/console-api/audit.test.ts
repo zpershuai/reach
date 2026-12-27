@@ -34,7 +34,10 @@ test("audit canonicalizes wrappers and allows only method-specific metadata", ()
   assert.throws(() => auditInvocation("tool.call", { name: "tool.call", arguments: params }));
 });
 
-test("audit batching runs off the emitter, bounds the queue and flushes on shutdown", async () => {
+test("audit batching runs off the emitter, bounds the queue and flushes on shutdown", async t => {
+  // On a busy runner, enqueuing 10,100 records can outlast the periodic flush.
+  // Isolate the immediate batch here. The next test exercises the interval.
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const directory = mkdtempSync(join(tmpdir(), "reach-audit-"));
   const store = new ConsoleStore(directory);
   const events = new GatewayEvents();
