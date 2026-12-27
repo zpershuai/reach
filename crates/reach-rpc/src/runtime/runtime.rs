@@ -335,6 +335,8 @@ impl EngineRuntime {
             RuntimeState::Heartbeating => {
                 match self.heartbeat.heartbeat() {
                     Ok(HeartbeatOutcome::Idle { interval }) => {
+                        // A lease alone is not recovery if the subsequent WebSocket keeps failing.
+                        self.backoff_secs = 1;
                         report_update_health();
                         self.emit(RuntimeEvent::Heartbeat {
                             leased: false,
@@ -1945,6 +1947,33 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn idle_heartbeat_resets_stale_backoff_without_masking_connect_failures() {
+        let heartbeat = FakeHeartbeat::new(vec![
+            Err("offline".into()),
+            Ok(HeartbeatOutcome::Idle {
+                interval: Duration::from_secs(15),
+            }),
+            Ok(lease_at("/session", 5000)),
+            Ok(lease_at("/session", 5000)),
+        ]);
+        let (mut factory, _, _) = factory(vec![], None, 0);
+        factory.fail = true;
+        let mut engine = runtime(
+            test_config(0, TimeoutPolicy::default()),
+            Box::new(heartbeat),
+            Box::new(factory),
+            Box::new(SharedClock::new(0)),
+        );
+        engine.backoff_secs = MAX_BACKOFF_SECS;
+        for seconds in [60, 15, 1, 2] {
+            let next = (0..4)
+                .map(|_| engine.step().unwrap())
+                .find(|step| *step != StepOutcome::Continue);
+            assert_eq!(next, Some(StepOutcome::Wait(Duration::from_secs(seconds))));
+        }
     }
 
     #[test]

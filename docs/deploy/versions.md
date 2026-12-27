@@ -4,7 +4,7 @@ English | [简体中文](versions_cn.md)
 
 MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.2`, Gateway `0.14.0` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
 
-Engine `0.6.2` fixes the lease check for desktop approval requests from Gateway `0.14.0`. A pending review can span renewals. Credential deposit and use remain bounded by the current lease.
+Engine `0.6.2` fixes the lease check for desktop approval requests from Gateway `0.14.0`. A pending review can span renewals. Credential deposit and use remain bounded by the current lease. Successful idle heartbeats reset the previous reconnect delay.
 
 Gateway `0.14.0` renews pending desktop sessions for up to 30 minutes, returns a fixed console inbox link and distinguishes Engine session timeouts. Check the Linux Vault wait limit before upgrading.
 
