@@ -83,6 +83,19 @@ HTTP sessions SHALL serialize tool dispatch with bounded queues and expire after
 - **WHEN** a valid MCP write fits within the 64 KiB received body limit but added internal metadata expands its RPC envelope
 - **THEN** the Gateway accepts it while retaining RPC validation and the WebSocket envelope limit
 
+### Requirement: HTTP session capacity by client
+The Gateway SHALL enforce its global session cap across active and retiring sessions and reserve capacity for distinct fixed-token identities.
+
+#### Scenario: Reserve capacity for other identities
+- **WHEN** a Controller or delegated token initializes a new session
+- **THEN** the Gateway SHALL limit each authenticated principal to half the total capacity rounded down, with a minimum of one. Sessions awaiting cleanup count toward both limits. A new session exceeding either limit SHALL receive HTTP 503.
+- **AND** changing a client label MUST NOT grant additional slots or close any existing Engine session
+
+#### Scenario: Reuse spare OAuth transport capacity
+- **WHEN** the global limit is reached
+- **THEN** the Gateway MAY retire the requesting client's oldest idle OAuth transport, or for a new principal an idle transport from another OAuth pool with multiple live sessions
+- **AND** it MUST preserve Engine ownership, in-flight work, body reads, notification streams and pending desktop approvals
+
 ### Requirement: OAuth Engine ownership spans MCP sessions
 HTTP MCP sessions for one OAuth client SHALL share Engine ownership, including after token refresh. Different clients and Controller-token callers MUST remain isolated. After the last session expires, ownership SHALL survive one additional idle TTL for reconnection, then be cleaned up. Explicit deletion of the last session, console disconnection, and shutdown SHALL clean up without grace. Each transport session SHALL emit exactly one connection and one disconnection event.
 

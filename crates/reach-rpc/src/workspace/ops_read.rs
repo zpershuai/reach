@@ -71,7 +71,9 @@ impl WorkspaceFilesystem {
         }
         let directory = open_verified_directory(self.root_for(&params.workspace)?, &params.path)?;
         let mut entries = Vec::new();
-        for (name, entry_type) in directory_entries(&directory, deadline, Some(&self.cancelled))? {
+        for (name, entry_type) in
+            directory_entries(&directory, deadline, Some(&self.cancelled), None)?
+        {
             entries.push(FsEntry {
                 path: normalize_rel_path(&params.path, &name),
                 name,

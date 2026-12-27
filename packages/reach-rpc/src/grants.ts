@@ -4,6 +4,9 @@ import { randomUUID } from "node:crypto";
 export type MutationMethod = "fs.write" | "fs.edit";
 export const GRANT_TTL_MS = 5 * 60 * 1000;
 
+const maxGrantsPerKind = 4096;
+export class GrantLimitError extends Error {}
+
 export interface GrantAuthority {
   principalId: string;
   engineId: string;
@@ -70,6 +73,7 @@ export class GrantStore {
     for (const [id, grant] of this.grants) {
       if (grant.expiresAt <= current) this.grants.delete(id);
     }
+    if (this.grants.size >= maxGrantsPerKind) throw new GrantLimitError("write grant limit exceeded");
     const grantId = randomUUID();
     const expiresAt = current + GRANT_TTL_MS;
     this.grants.set(grantId, { workspace, path: normalizedPath, methods: [...methods], expiresAt, authority: authority && { ...authority } });
@@ -85,7 +89,7 @@ export class GrantStore {
     }
     const now = this.now();
     for (const [id, grant] of this.processGrants) if (grant.expiresAt <= now) this.processGrants.delete(id);
-    if (this.processGrants.size >= 4096) throw new Error("process grant limit exceeded");
+    if (this.processGrants.size >= maxGrantsPerKind) throw new GrantLimitError("process grant limit exceeded");
     const grantId = randomUUID();
     const expiresAt = now + GRANT_TTL_MS;
     this.processGrants.set(grantId, { scope, expiresAt, authority: authority && { ...authority } });

@@ -95,8 +95,9 @@ fn append_output(task: &Arc<Mutex<Task>>, stream: &'static str, text: String, ca
         }
     }
 }
-pub(super) fn collect<R: Read + Send + 'static>(
-    mut pipe: R,
+pub(super) fn collect(
+    #[cfg(unix)] mut pipe: impl Read + std::os::fd::AsFd + Send + 'static,
+    #[cfg(not(unix))] mut pipe: impl Read + Send + 'static,
     task: Arc<Mutex<Task>>,
     stream: &'static str,
     cap: usize,
@@ -104,7 +105,30 @@ pub(super) fn collect<R: Read + Send + 'static>(
     thread::spawn(move || {
         let mut buffer = [0u8; 1024];
         let mut pending = Vec::new();
+        #[cfg(unix)]
+        let mut drain_started = None;
         loop {
+            // A detached descendant can keep the pipe open after group cleanup.
+            // Poll so the reader itself exits, even if no more bytes arrive.
+            #[cfg(unix)]
+            {
+                use rustix::event::{poll, PollFd, PollFlags, Timespec};
+                if task.lock().map_or(true, |t| t.terminal())
+                    && drain_started.get_or_insert_with(Instant::now).elapsed()
+                        >= Duration::from_secs(1)
+                {
+                    break;
+                }
+                let timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 50_000_000,
+                };
+                match poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&timeout)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
             match pipe.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {

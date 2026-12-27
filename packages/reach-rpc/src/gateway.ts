@@ -14,7 +14,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { z } from "zod";
-import { GrantStore, normalizeWorkspacePath } from "./grants.js";
+import { GrantLimitError, GrantStore, normalizeWorkspacePath } from "./grants.js";
 import { GATEWAY_VERSION } from "./version.js";
 export { normalizeWorkspacePath } from "./grants.js";
 import { WebSocket, WebSocketServer } from "ws";
@@ -113,6 +113,8 @@ export interface GatewayOptions {
 }
 
 function rejectUpgrade(socket: Duplex, status: "400 Bad Request" | "401 Unauthorized" = "401 Unauthorized"): void {
+  // Node has detached its HTTP error listener and ws will not own this socket.
+  socket.on("error", () => socket.destroy());
   socket.end("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", () => socket.destroy());
 }
 
@@ -556,7 +558,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
     });
   });
 
-  sessions.on("connection", (webSocket: WebSocket) => {
+  sessions.on("connection", (webSocket: WebSocket, request: IncomingMessage) => {
     const session = state.liveSession;
     if (!session) {
       webSocket.close(1011, "missing session binding");
@@ -573,6 +575,18 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       webSocket.terminate();
       release(1006);
     });
+    // ws consumes each data event first. Count partial frames while waiting
+    // for an RPC, excluding complete control frames and readiness refreshes.
+    const transport = request.socket;
+    let decodedAt = transport.bytesRead;
+    const decoded = () => { decodedAt = transport.bytesRead; };
+    const onData = () => {
+      if (decodedAt !== transport.bytesRead && forwarder.pendingRpcs.size) session.monitor?.replyProgress();
+    };
+    webSocket.on("ping", decoded);
+    webSocket.on("pong", decoded);
+    webSocket.on("message", decoded);
+    transport.on("data", onData);
     const leakTimer = () => {
       if (state.leaseTimer) clearTimeout(state.leaseTimer);
       state.leaseTimer = setTimeout(() => { if (state.liveSession === session) state.sessionLimitReached(); }, Math.max(0, session.leaseExpiresAt - now()));
@@ -656,6 +670,7 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
         const requestId = message.requestId;
         const pending = forwarder.pendingRpcs.get(requestId);
         if (!pending || pending.socket !== webSocket) return;
+        session.monitor?.replyProgress();
         clearTimeout(pending.timer);
         forwarder.pendingRpcs.delete(requestId);
         if (message.type === "error" && (message.error?.code === "DEADLINE_EXCEEDED" || message.error?.code === "SESSION_CLOSED")) {
@@ -752,6 +767,10 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
 
     webSocket.on("close", release);
     function release(code: number) {
+      transport.off("data", onData);
+      webSocket.off("ping", decoded);
+      webSocket.off("pong", decoded);
+      webSocket.off("message", decoded);
       if (!session || state.liveSession !== session) return;
       session.monitor?.stop();
       if (state.leaseTimer) clearTimeout(state.leaseTimer);
@@ -809,12 +828,19 @@ function createEngineGateway(options: EngineGatewayOptions, verifyEngineToken: (
       const parsed = grantRequestSchema.safeParse({ workspace, path, methods });
       const normalized = normalizeWorkspacePath(path);
       if (!parsed.success || !normalized) return { statusCode: 400, payload: { error: "invalid grant payload" } };
-      return { statusCode: 200, payload: grants.issue(workspace, normalized, parsed.data.methods, authority) };
+      try { return { statusCode: 200, payload: grants.issue(workspace, normalized, parsed.data.methods, authority) }; }
+      catch (cause) {
+        if (cause instanceof GrantLimitError) return { statusCode: 429, payload: { error: cause.message } };
+        throw cause;
+      }
     },
     processGrant: (sessionId, scope, authority) => {
       if (!binding(sessionId) || !state.liveSession?.ready || state.liveSession.closed) return mismatch();
       try { return { statusCode: 200, payload: grants.issueProcess({ ...scope, sessionId }, authority) }; }
-      catch { return { statusCode: 400, payload: { error: "invalid process grant payload" } }; }
+      catch (cause) {
+        if (cause instanceof GrantLimitError) return { statusCode: 429, payload: { error: cause.message } };
+        return { statusCode: 400, payload: { error: "invalid process grant payload" } };
+      }
     },
     forwardCredential: async (sessionId, method, params, deadline = Infinity) => {
       const session = state.liveSession;

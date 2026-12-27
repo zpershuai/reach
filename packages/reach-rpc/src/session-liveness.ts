@@ -12,7 +12,7 @@ export interface LivenessOptions {
 /** One monitor per upgraded socket. No probe renews application deadlines. */
 export class SessionLiveness {
   private timer?: NodeJS.Timeout;
-  private pending?: { token: string; sent: number };
+  private pending?: { token: string; sent: number; progress: number };
   private phase: "connecting" | "ready" | "closing" | "stopped" = "connecting";
   private readonly interval: number;
   private readonly budget: number;
@@ -35,7 +35,8 @@ export class SessionLiveness {
   probe = () => {
     if (this.phase !== "ready" || this.pending) return;
     clearTimeout(this.timer);
-    const ping = { token: randomUUID(), sent: performance.now() };
+    const sent = performance.now();
+    const ping = { token: randomUUID(), sent, progress: sent };
     this.pending = ping;
     this.timer = setTimeout(() => {
       if (this.pending === ping) this.trigger("SESSION_PONG_TIMEOUT");
@@ -49,10 +50,21 @@ export class SessionLiveness {
     }
   };
 
+  // An Engine Pong may be queued behind an in-flight response on this socket.
+  // Progress buys time for the same probe, but never satisfies it.
+  replyProgress(): void {
+    if (!this.pending) return;
+    const now = performance.now();
+    if (now - this.pending.progress >= this.budget) return;
+    this.pending.progress = now;
+    this.timer?.refresh();
+  }
+
   private pong = (payload: Buffer) => {
     if (!this.pending || !payload.equals(Buffer.from(this.pending.token))) return;
-    const elapsed = performance.now() - this.pending.sent;
-    if (elapsed >= this.budget) return this.trigger("SESSION_PONG_TIMEOUT");
+    const now = performance.now();
+    const elapsed = now - this.pending.sent;
+    if (now - this.pending.progress >= this.budget) return this.trigger("SESSION_PONG_TIMEOUT");
     clearTimeout(this.timer);
     this.pending = undefined;
     this.timer = setTimeout(this.probe, Math.max(1, this.interval - elapsed));

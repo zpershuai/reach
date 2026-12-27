@@ -9,6 +9,8 @@ export class McpNotifications {
   private initialized = false;
   private pending = true;
 
+  get attached(): boolean { return this.response !== undefined; }
+
   ready(): void {
     this.initialized = true;
     this.flush();

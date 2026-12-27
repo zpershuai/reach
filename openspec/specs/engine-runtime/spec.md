@@ -126,7 +126,12 @@ A GitHub version check MUST NOT count as the Runtime's one allowed heartbeat ope
 - **THEN** the Runtime continues POSTing `/heartbeat` to its configured Gateway origin on the Gateway-supplied interval
 
 ### Requirement: Engine detects a silent Gateway
-The Engine SHALL independently test its active WebSocket using standard Ping frames at least every 15 seconds by default, including during tool execution. It MUST treat a failed probe send or absence of a matching Pong on that connection within 10 seconds as a disconnect. Probe traffic MUST NOT extend application idle, authorization, lease, execution or rotation deadlines.
+The Engine SHALL independently test its active WebSocket using standard Ping frames at least every 15 seconds by default, including during tool execution. It MUST disconnect on a failed probe send or if the same connection receives no matching Pong within 10 seconds. Probe traffic MUST NOT extend application idle, authorization, lease, execution or rotation deadlines.
+
+#### Scenario: Probe queued behind a large reply
+- **WHEN** sending a reply takes longer than 10 seconds and the transport continues draining
+- **THEN** measured progress draining output ahead of the probe SHALL restart the 10-second window without replaying the reply
+- **AND** after draining or stalling it SHALL disconnect if the Pong is still absent for 10 seconds
 
 #### Scenario: Connection remains open locally after remote loss
 - **WHEN** an idle Engine receives no matching Pong and no close frame

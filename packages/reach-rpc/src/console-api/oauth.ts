@@ -12,6 +12,7 @@ import type { ClientAccess } from "./client-access.js";
 const accessTtlMs = 60 * 60 * 1000;
 const refreshTtlMs = 30 * 24 * 60 * 60 * 1000;
 const codeTtlMs = 5 * 60 * 1000;
+const maxSignedRequestLength = 16 * 1024;
 const pendingTtlMs = 10 * 60 * 1000;
 const unapprovedTtlMs = 60 * 60 * 1000;
 const maxUnapprovedClients = 256;
@@ -301,7 +302,7 @@ export class OAuthServer {
   }
 
   private openRequest(value: unknown): AuthorizationRequest | undefined {
-    if (typeof value !== "string" || value.length > 4096) return undefined;
+    if (typeof value !== "string" || value.length > maxSignedRequestLength) return undefined;
     const [payload, signature, extra] = value.split(".");
     if (!payload || !signature || extra !== undefined
       || !equal(signature, createHmac("sha256", this.requestKey).update(payload).digest("base64url"))) return undefined;
@@ -324,9 +325,10 @@ export class OAuthServer {
     if (resource !== null && resource.replace(/\/$/, "") !== this.resource && resource.replace(/\/$/, "") !== this.issuer) { fail("invalid_target", "Unknown resource"); return; }
     const approver = this.approver();
     if (!approver) { this.page(response, lang, 503, "notSetup", `<p>${escapeHtml(messages[lang].notSetupNote)}</p>`); return; }
+    const signed = this.signRequest({ approver: approver.binding, clientId: client.id, redirectUri, state, challenge, expiresAt: this.now() + pendingTtlMs });
+    if (signed.length > maxSignedRequestLength) throw new OAuthError(400, "invalid_request", "Authorization request is too large");
     // Keeps an unapproved registration alive while its owner is using it.
     this.store.db.prepare("UPDATE oauth_clients SET last_used_at=? WHERE id=? AND approved_at IS NULL").run(this.now(), client.id);
-    const signed = this.signRequest({ approver: approver.binding, clientId: client.id, redirectUri, state, challenge, expiresAt: this.now() + pendingTtlMs });
     this.consent(response, lang, signed, client, redirectUri, approver.sole);
   }
 
@@ -355,7 +357,6 @@ export class OAuthServer {
       return;
     }
     const peer = this.auth.peers.resolve(request);
-    this.auth.checkLimit(peer);
     // Only admins approve: the role is checked after the password and before any second factor is
     // asked for or consumed, and a read-only account fails exactly like wrong credentials.
     const username = approver.sole
@@ -400,8 +401,12 @@ export class OAuthServer {
       const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
       const separator = decoded.indexOf(":");
       if (separator < 0) throw new OAuthError(401, "invalid_client", "Malformed client credentials");
-      id = decodeURIComponent(decoded.slice(0, separator));
-      secret = decodeURIComponent(decoded.slice(separator + 1));
+      try {
+        id = decodeURIComponent(decoded.slice(0, separator));
+        secret = decodeURIComponent(decoded.slice(separator + 1));
+      } catch {
+        throw new OAuthError(401, "invalid_client", "Malformed client credentials");
+      }
       method = "client_secret_basic";
     }
     const client = this.client(id);

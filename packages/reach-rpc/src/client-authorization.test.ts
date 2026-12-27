@@ -27,7 +27,7 @@ const demoInventory = [demoKey, { ...demoKey, source: "managed" }].map(k => ({ .
 const owner = "c".repeat(48);
 const engineTokens = { "engine-a": "e".repeat(48), "engine-b": "f".repeat(48) };
 
-async function fixture(options: { delivery?: "legacy" | "prefer" | "required"; desktopTestEngine?: string; vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
+async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "prefer" | "required"; desktopTestEngine?: string; vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
   // macOS can alias TMPDIR through /var. Engine skill roots must be canonical.
   const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "reach-scoped-clients-"));
   let now = Date.now();
@@ -49,7 +49,7 @@ async function fixture(options: { delivery?: "legacy" | "prefer" | "required"; d
   const gateway = createGateway({
     desktopTestEngine: options.desktopTestEngine,
     desktopApproval: desktopDelivery(options.delivery && JSON.stringify([["oauth:example-client", options.delivery]])),
-    mcp: options.desktopTestEngine ? { sessionIdleMs: 300 } : undefined,
+    mcp: { maxSessions: options.maxSessions, sessionIdleMs: options.desktopTestEngine ? 300 : undefined },
     credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
     authentication: { controllerToken: owner, engineToken: engineTokens["engine-a"], engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: engineTokens["engine-b"] }],
@@ -161,6 +161,29 @@ async function fixture(options: { delivery?: "legacy" | "prefer" | "required"; d
     },
   };
 }
+
+test("fixed MCP credentials share capacity by principal across labels and concurrent initialization", async () => {
+  for (const first of ["controller", "delegated"]) {
+    const f = await fixture({ maxSessions: 4 });
+    try {
+      const [token, next] = first === "controller" ? [owner, f.clients.reader.token] : [f.clients.reader.token, owner];
+      const results = await Promise.all(Array.from({ length: 6 }, (_, i) => fetch(f.url + "/mcp", {
+        method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "initialize", params: {
+          protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test-" + i, version: "1" },
+        } }),
+      })));
+      assert.deepEqual(results.map(r => r.status).sort(), [200, 200, 503, 503, 503, 503]);
+      await f.mcp(next);
+      await f.mcp(f.clients.other.token);
+      const id = results.find(r => r.ok)!.headers.get("mcp-session-id")!;
+      assert.equal((await fetch(f.url + "/mcp", { method: "DELETE", headers: {
+        authorization: `Bearer ${token}`, "mcp-session-id": id,
+      } })).status, 200);
+      await f.mcp(token);
+    } finally { await f.close(); }
+  }
+});
 
 test("REST identity policy filters resources and rejects forged attribution, reads, writes and session adoption", async () => {
   const f = await fixture();

@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { BlockList, isIP } from "node:net";
 import { credentialDigest, hashPassword, normalizeUsername, validPassword, verifyPassword, type UserRole } from "./credentials.js";
@@ -35,8 +35,6 @@ export interface ConsoleSession {
 export type Actor = SessionUser | "Setup" | "Host CLI";
 
 export type AccountCheck = { status: "ok"; user: ConsoleUser } | { status: "totp_required"; user: ConsoleUser } | { status: "fail" };
-
-interface Bootstrap { csrfToken: string; expiresAt: number }
 
 export function profile(user: SessionUser | ConsoleUser): SessionUser {
   return { id: user.id, username: user.username, role: user.role, totpEnabled: user.totpEnabled };
@@ -90,13 +88,36 @@ export class PeerResolver {
 }
 
 interface FailureBucket { count: number; expiresAt: number; until: number }
+const peerLimit = 5;
+const globalLimit = 100;
 export class AuthRateLimiter {
+  private readonly pending = new Map<string, number>();
+  private pendingTotal = 0;
   private readonly peers = new Map<string, FailureBucket>();
   private global: FailureBucket = { count: 0, expiresAt: 0, until: 0 };
   constructor(private readonly now = Date.now) {}
   check(peer: string): void {
-    const until = Math.max(this.peers.get(peer)?.until ?? 0, this.global.until);
-    if (until > this.now()) throw new ConsoleError(429, "Too many attempts; try again later", "RATE_LIMITED", Math.ceil((until - this.now()) / 1000));
+    const now = this.now();
+    const bucket = this.peers.get(peer);
+    const until = Math.max(bucket?.until ?? 0, this.global.until);
+    // After backoff, admit one retry even if the previous failures are still in the window.
+    const remaining = (bucket: FailureBucket | undefined, limit: number) =>
+      Math.max(1, limit - (bucket && bucket.expiresAt > now ? bucket.count : 0));
+    if (until > now || (this.pending.get(peer) ?? 0) >= remaining(bucket, peerLimit)
+      || this.pendingTotal >= remaining(this.global, globalLimit)) {
+      throw new ConsoleError(429, "Too many attempts; try again later", "RATE_LIMITED", Math.max(1, Math.ceil((until - now) / 1000)));
+    }
+  }
+  reserve(peer: string): () => void {
+    this.check(peer);
+    this.pending.set(peer, (this.pending.get(peer) ?? 0) + 1);
+    this.pendingTotal++;
+    return () => {
+      const left = this.pending.get(peer)! - 1;
+      if (left) this.pending.set(peer, left);
+      else this.pending.delete(peer);
+      this.pendingTotal--;
+    };
   }
   failed(peer: string): void {
     const now = this.now();
@@ -107,14 +128,15 @@ export class AuthRateLimiter {
       if (next.count >= threshold) next.until = now + Math.min(15 * 60_000, 30_000 * 2 ** Math.min(10, next.count - threshold));
       return next;
     };
-    this.peers.set(peer, bump(this.peers.get(peer), 5));
-    this.global = bump(this.global, 100);
+    this.peers.set(peer, bump(this.peers.get(peer), peerLimit));
+    this.global = bump(this.global, globalLimit);
   }
 }
 
 export class ConsoleAuth {
   private setupDigest: string | undefined;
-  private readonly bootstraps = new Map<string, Bootstrap>();
+  private readonly bootstrapKey = randomBytes(32);
+  private readonly usedBootstraps = new Map<string, number>();
   readonly users: UserStore;
   readonly peers: PeerResolver;
   private readonly limiter: AuthRateLimiter;
@@ -182,18 +204,17 @@ export class ConsoleAuth {
     return `${name}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${this.config.publicOrigin.startsWith("https:") ? "; Secure" : ""}`;
   }
 
-  private bootstrap(request: IncomingMessage, response?: ServerResponse): Bootstrap {
-    const id = cookie(request, "reach_console_bootstrap");
-    const existing = id ? this.bootstraps.get(credentialDigest(id)) : undefined;
-    if (existing && existing.expiresAt > this.now()) return existing;
-    if (!response) throw new ConsoleError(403, "Load the sign-in page first", "CSRF_REJECTED");
-    for (const [key, value] of this.bootstraps) if (value.expiresAt <= this.now()) this.bootstraps.delete(key);
-    if (this.bootstraps.size >= 1024) this.bootstraps.delete(this.bootstraps.keys().next().value!);
-    const nextId = randomBytes(32).toString("hex");
-    const next = { csrfToken: randomBytes(32).toString("hex"), expiresAt: this.now() + recentMs };
-    this.bootstraps.set(credentialDigest(nextId), next);
-    response.setHeader("set-cookie", this.cookieValue("reach_console_bootstrap", nextId, recentMs / 1000));
-    return next;
+  // Only successful sign-ins need replay state. Anonymous page loads cannot evict another form.
+  private bootstrap(request: IncomingMessage, response?: ServerResponse): string {
+    const now = this.now();
+    let id = cookie(request, "reach_console_bootstrap");
+    const expiresAt = Number(id?.split(".")[0]);
+    if (!id || !/^\d{1,16}\.[a-f0-9]{64}$/.test(id) || expiresAt <= now || expiresAt > now + recentMs || this.usedBootstraps.has(id)) {
+      if (!response) throw new ConsoleError(403, "Load the sign-in page first", "CSRF_REJECTED");
+      id = `${now + recentMs}.${randomBytes(32).toString("hex")}`;
+      response.setHeader("set-cookie", this.cookieValue("reach_console_bootstrap", id, recentMs / 1000));
+    }
+    return createHmac("sha256", this.bootstrapKey).update(id).digest("hex");
   }
 
   private signIn(request: IncomingMessage, response: ServerResponse, user: ConsoleUser): void {
@@ -203,7 +224,8 @@ export class ConsoleAuth {
       .run(credentialDigest(id), user.id, csrfToken, this.now(), this.now(), this.now());
     this.users.recordLogin(user.id);
     const bootstrapId = cookie(request, "reach_console_bootstrap");
-    if (bootstrapId) this.bootstraps.delete(credentialDigest(bootstrapId));
+    for (const [key, expiry] of this.usedBootstraps) if (expiry <= this.now()) this.usedBootstraps.delete(key);
+    if (bootstrapId) this.usedBootstraps.set(bootstrapId, Number(bootstrapId.split(".")[0]));
     response.setHeader("set-cookie", [this.cookieValue("reach_console", id, absoluteMs / 1000), this.cookieValue("reach_console_bootstrap", "", 0)]);
     sendJson(response, 200, { authenticated: true, user: profile(user), csrfToken });
   }
@@ -223,29 +245,31 @@ export class ConsoleAuth {
    */
   async verifyAccount(peer: string, route: string, username: unknown, password: unknown, code: unknown,
     options: { requireFactor?: boolean; role?: UserRole } = {}): Promise<AccountCheck> {
-    const name = normalizeUsername(username);
-    const candidate = name ? this.users.credentialsFor(name) : undefined;
-    const usable = typeof password === "string" && password.length <= 1024;
-    const passwordOk = usable && await verifyPassword(password, candidate?.passwordHash ?? await this.dummyHash) && Boolean(candidate);
-    // The account may have changed while scrypt ran: decide on its current row, and only if the
-    // password that was checked is still its password (a reset in between invalidates this attempt).
-    const account = passwordOk && name ? this.users.credentialsFor(name) : undefined;
-    let result: AccountCheck = { status: "fail" };
-    if (account && account.id === candidate!.id && account.passwordHash === candidate!.passwordHash && !account.disabled
-      && (!options.role || account.role === options.role)) {
-      const factor = typeof code === "string" ? code.trim().replace(/\s+/g, "").toUpperCase() : "";
-      if (options.requireFactor === false || !account.totpEnabled) result = { status: "ok", user: account };
-      else if (!factor) result = { status: "totp_required", user: account };
-      else if (this.users.credentials.acceptFactor(account.id, factor, this.now())) result = { status: "ok", user: account };
-    }
-    if (result.status === "fail") this.failed(peer, route);
-    return result;
+    const release = this.limiter.reserve(peer);
+    try {
+      const name = normalizeUsername(username);
+      const candidate = name ? this.users.credentialsFor(name) : undefined;
+      const usable = typeof password === "string" && password.length <= 1024;
+      const passwordOk = usable && await verifyPassword(password, candidate?.passwordHash ?? await this.dummyHash) && Boolean(candidate);
+      // The account may have changed while scrypt ran: decide on its current row, and only if the
+      // password that was checked is still its password (a reset in between invalidates this attempt).
+      const account = passwordOk && name ? this.users.credentialsFor(name) : undefined;
+      let result: AccountCheck = { status: "fail" };
+      if (account && account.id === candidate!.id && account.passwordHash === candidate!.passwordHash && !account.disabled
+        && (!options.role || account.role === options.role)) {
+        const factor = typeof code === "string" ? code.trim().replace(/\s+/g, "").toUpperCase() : "";
+        if (options.requireFactor === false || !account.totpEnabled) result = { status: "ok", user: account };
+        else if (!factor) result = { status: "totp_required", user: account };
+        else if (this.users.credentials.acceptFactor(account.id, factor, this.now())) result = { status: "ok", user: account };
+      }
+      if (result.status === "fail") this.failed(peer, route);
+      return result;
+    } finally { release(); }
   }
 
   /** Verifies the signed-in user's current password, sharing rate limits; marks the session re-authenticated. */
   async confirmPassword(request: IncomingMessage, session: ConsoleSession, password: unknown, route: string): Promise<void> {
     const peer = this.peers.resolve(request);
-    this.limiter.check(peer);
     const result = await this.verifyAccount(peer, route, session.user.username, password, undefined, { requireFactor: false });
     if (result.status !== "ok" || result.user.id !== session.user.id) throw new ConsoleError(401, "Invalid credentials", "INVALID_CREDENTIALS");
     this.store.db.prepare("UPDATE console_sessions SET reauthenticated_at=? WHERE digest=?").run(this.now(), session.digest);
@@ -268,7 +292,7 @@ export class ConsoleAuth {
       if (path === "me" && request.method === "GET") {
         const session = this.session(request);
         sendJson(response, 200, session ? { authenticated: true, user: session.user, csrfToken: session.csrfToken }
-          : { authenticated: false, setupRequired: !this.users.any(), csrfToken: this.bootstrap(request, response).csrfToken });
+          : { authenticated: false, setupRequired: !this.users.any(), csrfToken: this.bootstrap(request, response) });
         return true;
       }
       if (request.method !== "POST" || path === "me") throw new ConsoleError(405, "Method not allowed", "METHOD_NOT_ALLOWED");
@@ -277,12 +301,13 @@ export class ConsoleAuth {
       if (["setup", "login", "reauth"].includes(path)) this.limiter.check(peer);
       let session: ConsoleSession | undefined;
       if (path === "logout" || path === "reauth") session = this.require(request, true);
-      else this.checkCsrf(request, this.bootstrap(request).csrfToken);
+      else this.checkCsrf(request, this.bootstrap(request));
       const value = await readJsonBody(request);
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new ConsoleError(400, "Invalid request", "INVALID_REQUEST");
       const body = value as Record<string, unknown>;
       const route = `/api/console/${path}`;
       if (path === "setup") {
+        this.limiter.check(peer);
         if (!this.setupDigest || typeof body.token !== "string" || !equal(credentialDigest(body.token), this.setupDigest)) {
           this.failed(peer, route);
           throw new ConsoleError(403, "Invalid credentials", "INVALID_CREDENTIALS");

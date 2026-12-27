@@ -1,4 +1,5 @@
 use super::*;
+use regex::RegexSet;
 
 impl WorkspaceFilesystem {
     pub fn glob(&mut self, params: &FsGlobParams) -> Result<FsGlobResult, FilesystemError> {
@@ -40,20 +41,24 @@ impl WorkspaceFilesystem {
         }
         let root = open_verified_directory(self.root_for(&params.workspace)?, &params.path)?;
         let ignored = if params.respect_gitignore {
-            read_ignore_patterns(&root, Some(&self.cancelled))
+            Some(read_ignore_patterns(&root, Some(&self.cancelled))?)
         } else {
-            Vec::new()
+            None
         };
+        let matcher = Regex::new(&glob_source(&params.pattern))
+            .map_err(|_| FilesystemError::new("INVALID_PARAMS"))?;
         let mut matches = Vec::new();
         let mut truncated = false;
+        let mut skipped = false;
         walk_file_entries(
             &root,
             "",
-            &ignored,
+            ignored.as_ref(),
+            &mut skipped,
             deadline,
             Some(&self.cancelled),
             &mut |_descriptor, file| {
-                if !glob_matches(&params.pattern, file) {
+                if !matcher.is_match(file) {
                     return Ok(WalkControl::Continue);
                 }
                 if matches.len() == MAX_GLOB_RESULTS {
@@ -74,7 +79,7 @@ impl WorkspaceFilesystem {
             query,
             CursorField::Matches(values),
             params.max_results as usize,
-            truncated,
+            truncated || skipped,
         )?;
         match items {
             CursorField::Matches(matches) => Ok(FsGlobResult {
@@ -127,22 +132,22 @@ impl WorkspaceFilesystem {
             };
         }
         let root = open_verified_directory(self.root_for(&params.workspace)?, &params.path)?;
+        let ignored = read_ignore_patterns(&root, Some(&self.cancelled))?;
+        let include = RegexSet::new(params.include.iter().map(|pattern| glob_source(pattern)))
+            .map_err(|_| FilesystemError::new("INVALID_PARAMS"))?;
         let mut scanned = 0usize;
         let mut truncated = false;
         let mut matches = Vec::new();
+        let mut skipped = false;
         walk_file_entries(
             &root,
             "",
-            &[],
+            Some(&ignored),
+            &mut skipped,
             deadline,
             Some(&self.cancelled),
             &mut |file, path| {
-                if !params.include.is_empty()
-                    && !params
-                        .include
-                        .iter()
-                        .any(|pattern| glob_matches(pattern, path))
-                {
+                if !include.is_empty() && !include.is_match(path) {
                     return Ok(WalkControl::Continue);
                 }
                 let meta = file.metadata().map_err(|_| denied())?;
@@ -194,7 +199,7 @@ impl WorkspaceFilesystem {
             query,
             CursorField::Matches(values),
             params.max_matches as usize,
-            truncated,
+            truncated || skipped,
         )?;
         match items {
             CursorField::Matches(matches) => Ok(FsGrepResult {
@@ -209,19 +214,95 @@ impl WorkspaceFilesystem {
         }
     }
 }
-pub(super) fn read_ignore_patterns(root: &Descriptor, cancelled: Option<&Token>) -> Vec<String> {
-    let Ok(mut file) = open_child(root, ".gitignore", false) else {
-        return Vec::new();
+
+#[derive(Clone, Copy)]
+struct IgnoreRule {
+    order: usize,
+    exclude: bool,
+    directory_only: bool,
+}
+
+pub(super) struct IgnoreRules {
+    // Keep common literal names and extension lists out of the regex automaton.
+    names: HashMap<String, IgnoreRule>,
+    extensions: HashMap<String, IgnoreRule>,
+    patterns: RegexSet,
+    rules: Vec<IgnoreRule>,
+}
+
+impl IgnoreRules {
+    fn excludes(&self, name: &str, path: &str, directory: bool) -> bool {
+        if name == ".git" {
+            return true;
+        }
+        let extension = name
+            .rsplit_once('.')
+            .and_then(|(_, ext)| self.extensions.get(ext));
+        let matched = self.patterns.matches(path);
+        self.names
+            .get(name)
+            .into_iter()
+            .chain(extension)
+            .chain(matched.iter().map(|i| &self.rules[i]))
+            .filter(|rule| !rule.directory_only || directory)
+            .max_by_key(|rule| rule.order)
+            .is_some_and(|rule| rule.exclude)
+    }
+}
+
+fn read_ignore_patterns(
+    root: &Descriptor,
+    cancelled: Option<&Token>,
+) -> Result<IgnoreRules, FilesystemError> {
+    let too_large = || FilesystemError::new("GITIGNORE_TOO_LARGE");
+    let bytes = match open_child(root, ".gitignore", false)
+        .and_then(|mut file| read_regular_file(&mut file, MAX_FILE_BYTES, cancelled))
+    {
+        Ok(bytes) => bytes,
+        Err(error) if error.code == "FILE_TOO_LARGE" => return Err(too_large()),
+        Err(error) if error.code == "SESSION_CLOSED" => return Err(error),
+        Err(_) => Vec::new(),
     };
-    let Ok(bytes) = read_regular_file(&mut file, MAX_FILE_BYTES, cancelled) else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&bytes)
+    let mut names = HashMap::new();
+    let mut extensions = HashMap::new();
+    let mut sources = Vec::new();
+    let mut rules = Vec::new();
+    for (order, line) in String::from_utf8_lossy(&bytes)
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('!'))
-        .map(ToOwned::to_owned)
-        .collect()
+        .enumerate()
+    {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let pattern = line.strip_prefix('!').unwrap_or(line);
+        if pattern.is_empty() || pattern == "/" {
+            continue;
+        }
+        let rule = IgnoreRule {
+            order,
+            exclude: !line.starts_with('!'),
+            directory_only: pattern.ends_with('/'),
+        };
+        if !pattern.contains(['/', '*', '?']) {
+            names.insert(pattern.to_owned(), rule);
+        } else if let Some(ext) = pattern
+            .strip_prefix("*.")
+            .filter(|s| !s.contains(['.', '/', '*', '?']))
+        {
+            extensions.insert(ext.to_owned(), rule);
+        } else {
+            sources.push(ignore_source(pattern));
+            rules.push(rule);
+        }
+    }
+    let patterns = RegexSet::new(sources).map_err(|_| too_large())?;
+    Ok(IgnoreRules {
+        names,
+        extensions,
+        patterns,
+        rules,
+    })
 }
 
 pub(super) enum WalkControl {
@@ -232,7 +313,8 @@ pub(super) enum WalkControl {
 pub(super) fn walk_file_entries(
     directory: &Descriptor,
     prefix: &str,
-    ignored: &[String],
+    ignored: Option<&IgnoreRules>,
+    skipped: &mut bool,
     deadline: Option<Instant>,
     cancelled: Option<&Token>,
     on_file: &mut dyn FnMut(&mut File, &str) -> Result<WalkControl, FilesystemError>,
@@ -241,7 +323,7 @@ pub(super) fn walk_file_entries(
     if prefix.split('/').count() > MAX_TRAVERSAL_DEPTH {
         return Err(FilesystemError::new("DIRECTORY_TOO_DEEP"));
     }
-    for (name, entry_type) in directory_entries(directory, deadline, cancelled)? {
+    for (name, entry_type) in directory_entries(directory, deadline, cancelled, Some(skipped))? {
         ensure_before_deadline(deadline, cancelled)?;
         if entry_type == FsEntryType::Symlink {
             continue;
@@ -251,22 +333,27 @@ pub(super) fn walk_file_entries(
         } else {
             format!("{prefix}/{name}")
         };
-        if ignored
-            .iter()
-            .any(|pattern| gitignore_matches(pattern, &relative))
-        {
+        if ignored.is_some_and(|rules| {
+            rules.excludes(&name, &relative, entry_type == FsEntryType::Directory)
+        }) {
             continue;
         }
         // Directory contents can change after enumeration. No-follow opens
         // either pin the entry or skip a disappeared/retyped child.
-        let Some(mut file) =
-            open_traversal_child(directory, &name, entry_type == FsEntryType::Directory)?
+        let Some(mut file) = open_traversal_child(
+            directory,
+            &name,
+            entry_type == FsEntryType::Directory,
+            skipped,
+        )?
         else {
             continue;
         };
         let control = if entry_type == FsEntryType::Directory {
             let child = file.into();
-            walk_file_entries(&child, &relative, ignored, deadline, cancelled, on_file)?
+            walk_file_entries(
+                &child, &relative, ignored, skipped, deadline, cancelled, on_file,
+            )?
         } else {
             // Pass the pinned file to grep rather than opening its name again.
             on_file(&mut file, &relative)?

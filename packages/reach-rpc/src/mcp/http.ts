@@ -171,6 +171,19 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
   };
   const sessions = new Map<string, HttpSession>();
   const retired = new Set<HttpSession>();
+  const fixedLimit = Math.max(1, Math.floor(maxSessions / 2));
+
+  // Fixed credentials own independent Engine sessions, so evicting them could stop a running task.
+  function checkFixedLimit(principal: string): void {
+    let count = 0;
+    for (const group of [sessions.values(), retired]) {
+      for (const session of group) {
+        if (session.principal === principal && ++count >= fixedLimit) {
+          throw new HttpError(503, "MCP session limit reached for this client");
+        }
+      }
+    }
+  }
   const pools = new Map<string, OwnerPool>();
   let stopped = false;
 
@@ -239,6 +252,25 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
     session.retireReason ??= reason;
     retired.add(session);
     return scheduleCleanup(session, deadline);
+  }
+
+  // Only pooled OAuth transports can be recycled without closing Engine sessions.
+  // Prefer this client's oldest idle transport. A new principal may also take a
+  // spare slot from a pool with multiple sessions, never another client's last one.
+  function idleTransport(principal: string): HttpSession | undefined {
+    let own: HttpSession | undefined;
+    let spare: HttpSession | undefined;
+    // pool.sessions includes retired transports awaiting cleanup.
+    const live = new Map<string, number>();
+    for (const { principal: id } of sessions.values()) live.set(id, (live.get(id) ?? 0) + 1);
+    for (const session of sessions.values()) {
+      if (!session.pool || session.queued || session.reading || session.pending || session.notifications.attached
+        || options.pendingDesktop?.(session.principal)) continue;
+      if (session.principal === principal) {
+        if (!own || session.lastUsed < own.lastUsed) own = session;
+      } else if (!live.has(principal) && live.get(session.principal)! > 1 && (!spare || session.lastUsed < spare.lastUsed)) spare = session;
+    }
+    return own ?? spare;
   }
 
   function requireActive(session: HttpSession): void {
@@ -372,7 +404,17 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
         const client = params?.clientInfo as Record<string, unknown> | undefined;
         if (typeof params?.protocolVersion !== "string" || !params.capabilities || typeof params.capabilities !== "object" || Array.isArray(params.capabilities)
           || !client || typeof client.name !== "string" || typeof client.version !== "string") throw new HttpError(400, "Invalid initialize parameters");
-        if (sessions.size + retired.size >= maxSessions) throw new HttpError(503, "MCP session limit reached");
+        const fixed = controller || verified?.kind === "delegated";
+        if (fixed) checkFixedLimit(principal);
+        if (sessions.size + retired.size >= maxSessions) {
+          if (verified && !options.authorization!.valid(verified)) throw new HttpError(401, "Unauthorized");
+          const idle = idleTransport(principal);
+          if (idle) {
+            await bounded(retire(idle, deadline), deadline);
+            if (fixed) checkFixedLimit(principal);
+          }
+          if (stopped || sessions.size + retired.size >= maxSessions) throw new HttpError(503, "MCP session limit reached");
+        }
         // Dedicated desktop principals offer only the latest session-based revision.
         // The client must accept that version before URL capability can be used.
         const required = !!oauthClient && options.requiredDesktop?.(principal);

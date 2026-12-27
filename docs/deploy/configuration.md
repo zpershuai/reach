@@ -27,7 +27,7 @@ Point the domain's A record to the VPS. Any AAAA record must reach the same serv
 | OAuth token | Approved application's private settings | Current policy; review legacy-global applications |
 | Engine token | Gateway env and Mac Engine env | Heartbeat authentication bound to the Engine ID |
 | session token | Gateway heartbeat response, briefly held by Engine | One WSS session; valid for 30 seconds and usable once |
-| grant ID | Gateway memory, briefly held by client | File grants bind workspace, path and write methods. Process grants bind sessionId plus execute (workspace/script/launchId) or control (processId). Both expire, currently after five minutes |
+| grant ID | Gateway memory, briefly held by client | File grants bind workspace, path and write methods. Process grants bind sessionId plus execute (workspace/script/launchId) or control (processId). Both expire after five minutes. Each Engine allows up to 4,096 active grants of each kind. Further requests for that kind return HTTP 429 |
 
 The two long-lived tokens must differ and each contain at least 32 characters. Generate 32 random bytes as 64 hexadecimal characters for each. Engine tokens accept only ASCII letters, digits and `-_.`, so hexadecimal is suitable. Production TLS must validate certificates.
 
@@ -108,7 +108,7 @@ Git ignores `.reach/`, `deploy/*.env` and the real `deploy/engines.json` registr
 | `REACH_MCP_ALLOWED_ORIGINS` | Empty | Comma-separated complete HTTP MCP Origins. Requests with Origin are denied by default; cloud clients without it work normally |
 | `REACH_MCP_SESSION_IDLE_MS` | `300000` | HTTP MCP idle expiry, closing its Engine sessions |
 | `REACH_MCP_RESPONSE_TIMEOUT_MS` | `25000` | Response budget covering body reading, queueing and execution |
-| `REACH_MCP_MAX_SESSIONS` | `128` | Total HTTP MCP sessions, including pending cleanup |
+| `REACH_MCP_MAX_SESSIONS` | `128` | Total HTTP MCP sessions including pending cleanup. Each Controller or delegated identity gets at most half this limit, rounded down with a minimum of one (64 by default). At capacity, the Gateway recycles the oldest idle OAuth session for that client. A new client can reclaim a spare idle session from a client with multiple OAuth sessions. Active requests, notification streams and pending desktop approvals are protected. If no slot is available, initialization returns HTTP 503 |
 | `REACH_MCP_MAX_QUEUE` | `16` | Per-session total of body reads, queued and running requests; returns 429 when full |
 
 Partial configuration of the three authentication variables fails startup. Authentication is mandatory on non-loopback listeners. Listening on all container interfaces does not expose VPS ports: Compose's `127.0.0.1:28787:8787` controls that boundary.

@@ -1,6 +1,6 @@
 [package]
 name = "reach-rpc"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -16,7 +16,7 @@ tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 uuid = { version = "1", features = ["v4"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
@@ -26,10 +26,6 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 [[bin]]
 name = "engine"
 path = "src/bin/engine.rs"
-
-[[bin]]
-name = "session-client"
-path = "src/bin/session-client.rs"
 
 [[bin]]
 name = "roundtrip"

@@ -7,8 +7,6 @@ export const MAX_WEBSOCKET_TEXT_BYTES = 1024 * 1024;
 export const SESSION_LEASE_MS = 5 * 60 * 1000;
 /** Gateway-enforced inbound-idle limit while a session is live. */
 export const SESSION_IDLE_MS = 5 * 60 * 1000;
-/** Client advisory for how often an Agent should renew before its lease expires. */
-export const SESSION_RENEW_CADENCE_MS = 60 * 1000;
 export const SESSION_RPC_TIMEOUT_MS = 30_000;
 /** Bound on a live WebSocket that has not yet sent valid `session.ready`. */
 export const SESSION_CONNECTING_MS = 15_000;

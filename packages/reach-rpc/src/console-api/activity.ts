@@ -124,7 +124,11 @@ export class ActivityLog {
   prune(): number {
     const days = this.retentionDays();
     if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error("Invalid audit retention");
-    return Number(this.store.db.prepare("DELETE FROM activity WHERE ts < ?").run(this.now() - days * 86_400_000).changes);
+    const cutoff = this.now() - days * 86_400_000;
+    return this.store.transaction(() => {
+      this.store.db.prepare("DELETE FROM clients WHERE last_seen_at < ?").run(cutoff);
+      return Number(this.store.db.prepare("DELETE FROM activity WHERE ts < ?").run(cutoff).changes);
+    });
   }
 
   close(): void { clearInterval(this.pruneTimer); }

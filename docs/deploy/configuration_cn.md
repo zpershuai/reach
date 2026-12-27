@@ -27,7 +27,7 @@
 | OAuth token | 已批准应用私有设置 | 当前策略；旧 legacy-global 应用须复核 |
 | Engine token | Gateway env、Mac Engine env | Engine 心跳认证，绑定配置的 Engine ID |
 | session token | Gateway 心跳响应，Engine 短期持有 | 建立一次 WSS 会话；30 秒有效且只可消费一次 |
-| grant ID | Gateway 内存，客户端短期持有 | 文件 grant 按工作区、路径、方法授权写入；进程 grant 按 sessionId 与 execute（workspace/script/launchId）或 control（processId）授权；均检查有效期，当前为 5 分钟 |
+| grant ID | Gateway 内存，客户端短期持有 | 文件 grant 按工作区、路径、方法授权写入；进程 grant 按 sessionId 与 execute（workspace/script/launchId）或 control（processId）授权；两类 grant 的有效期均为 5 分钟。每台 Engine 的每类有效 grant 上限为 4,096 个，超限后申请该类 grant 返回 HTTP 429 |
 
 两份长期 token 必须不同，至少 32 字符。推荐各生成 32 随机字节的十六进制字符串，即 64 字符。Engine token 只接受 ASCII 字母、数字和 `-_.`，十六进制值符合要求。生产环境采用 TLS 校验证书，不关闭证书检查。
 
@@ -108,7 +108,7 @@ PY
 | `REACH_MCP_ALLOWED_ORIGINS` | 空 | HTTP MCP 允许的完整 Origin，逗号分隔；默认拒绝带 Origin 的请求，无该头的云端客户端正常使用 |
 | `REACH_MCP_SESSION_IDLE_MS` | `300000` | HTTP MCP 空闲过期时间；过期关闭所持有的 Engine 会话 |
 | `REACH_MCP_RESPONSE_TIMEOUT_MS` | `25000` | HTTP MCP 响应预算，覆盖请求体读取、排队和执行 |
-| `REACH_MCP_MAX_SESSIONS` | `128` | HTTP MCP 会话总上限，含待清理会话 |
+| `REACH_MCP_MAX_SESSIONS` | `128` | HTTP MCP 会话总上限，含待清理会话。每个 Controller 或委托令牌身份最多占一半，向下取整且至少 1 个，默认 64 个。达到上限时优先回收本客户端最久未使用的空闲 OAuth 会话。新客户端也可使用其他客户端多出的空闲 OAuth 会话名额。正在处理请求、接收通知或等待桌面审批的会话受保护。无可用名额时初始化返回 HTTP 503 |
 | `REACH_MCP_MAX_QUEUE` | `16` | 每个 HTTP MCP 会话正在读取请求体、排队和运行的请求总上限，满时返回 429 |
 
 三项认证配置只设置其中一项会启动失败；非回环监听必须启用认证。Docker 内监听所有容器接口不等于公开 VPS 端口，公开范围由 Compose 的 `127.0.0.1:28787:8787` 决定。
