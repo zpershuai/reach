@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Private request and status
-HTTP and bundled stdio MCP SHALL support requesting, checking, cancelling and invoking a credential authorization. Requests MUST identify a device, registered Consumer, operation and target. They MUST reject secret fields and caller-provided approval details. A pending request SHALL return an opaque ID, state and expiry without waiting for browser approval. Legacy delivery includes a private HTTPS approval URL. URL elicitation replaces that field with `approvalDelivery: "elicitation"`.
+HTTP and bundled stdio MCP SHALL support requesting, checking, cancelling and invoking a credential authorization. Requests MUST identify a device, registered Consumer, operation and target. They MUST reject secret fields and caller-provided approval details. A pending request SHALL return an opaque ID, state and expiry without waiting for browser approval. Only non-desktop requests may return a private HTTPS approval URL. Desktop unlock requests MUST use link-free delivery.
 
 #### Scenario: Host has no private input surface
 - **WHEN** an authorized Skill requests login on a ready device
@@ -24,30 +24,28 @@ Reach SHALL record attributed request, decision, revocation and use outcomes usi
 - **WHEN** elicitation succeeds or fails
 - **THEN** tool content, structured results, metadata, errors, logs and exports contain neither the approval URL nor its locator, and client responses are never echoed
 
-## ADDED Requirements
+### Requirement: Automatic desktop approval delivery
+The Gateway MUST select a single approval interface for an assigned desktop unlock according to the initiating session's capabilities. Client labels, tool arguments and deployment mode strings MUST NOT select delivery. Desktop receipts MUST contain only authorizationId, state requested, expiresAt and approvalDelivery. Other operations keep their existing contracts.
 
-### Requirement: Desktop delivery policy
-The Gateway SHALL select delivery by authenticated principal for assigned `desktop/unlock` requests. Existing installations default to legacy delivery. Prefer mode allows legacy delivery only when URL support is absent before preparation. Required mode MUST reject paths without URL support before creating an authorization. Tool arguments and client labels MUST NOT select policy.
+#### Scenario: MCP Apps with or without native prompts
+- **WHEN** an authorized HTTP client advertises the MCP Apps HTML MIME type
+- **THEN** the credential request tool references the approval resource and desktop delivery is app
+- **AND** the card opens only the configured HTTPS console inbox on a user gesture, without passing a locator or accepting secrets
 
-#### Scenario: Compatibility
-- **WHEN** the principal uses legacy delivery or requests another assigned operation
-- **THEN** existing HTTP and bundled stdio receipts retain their private link and no elicitation is sent
-- **AND** connecting, busy, invalid or unauthorized requests never prompt
+#### Scenario: Native prompt
+- **WHEN** a bound OAuth client lacks card support and accepts an eligible URL prompt
+- **THEN** delivery is elicitation and no additional inbox request is created
 
-#### Scenario: Client lacks URL support
-- **WHEN** an old, form-only, bundled stdio or direct control client requests desktop unlock
-- **THEN** prefer mode preserves legacy delivery and required mode returns a safe failure without a locator or pending authorization
-
-#### Scenario: Eligible desktop request
-- **WHEN** a URL-capable HTTP client in prefer or required mode accepts navigation for its prepared request
-- **THEN** the caller receives only authorizationId, state requested, expiresAt and approvalDelivery set to elicitation
-- **AND** status and cancellation continue to use the same device and authorization, with no extension of the original deadline
+#### Scenario: Console inbox
+- **WHEN** an authorized client cannot display either interface
+- **THEN** delivery is console and the caller receives no private link
+- **AND** only the designated recently authenticated administrator can list active inbox requests and review them, including requests presented by card
 
 ### Requirement: Same user and explicit one-time approval
-For elicited desktop requests the Gateway MUST verify that the originating single-user OAuth grant belongs to the designated approver and that the recently authenticated browser actor is that same admin. It MUST enforce the assigned device, target, Consumer revision, operation and original owner throughout. Only one-time approval is permitted.
+For all OAuth desktop requests the Gateway MUST verify that the originating single-user OAuth grant belongs to the designated approver and that the recently authenticated browser actor is that same admin. It MUST enforce the assigned device, target, Consumer revision, operation and original owner throughout. Only one-time approval is permitted.
 
 #### Scenario: Identity cannot be established
-- **WHEN** URL delivery is selected but the initiating identity is absent, shared, invalid or mismatched
+- **WHEN** an OAuth desktop request arrives but the initiating identity is absent, shared, invalid or mismatched
 - **THEN** the request fails before preparation without a text fallback or disclosure of the expected identity
 
 #### Scenario: Untrusted review or premature submission

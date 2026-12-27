@@ -1,3 +1,4 @@
+import { Approvals } from "./Approvals";
 import { useVaultLocator, VaultApproval } from "./VaultApproval";
 import type { Snapshot } from "./types";
 import { formatNumber } from "./ui";
@@ -20,13 +21,14 @@ const navigation = [
   ["topology", "nav.topology"],
   ["clients", "nav.clients"],
   ["devices", "nav.devices"],
+  ["approvals", "nav.approvals"],
   ["activity", "nav.activity"],
   ["skills", "nav.skills"],
   ["settings", "nav.settings"],
   ["users", "nav.users"],
 ] as const;
 /** Views only administrators can open; others fall back to Overview. */
-const adminOnly = new Set<string>(["users"]);
+const adminOnly = new Set<string>(["users", "approvals"]);
 function ThemeToggle({
   theme,
   shared,
@@ -86,7 +88,8 @@ function ThemeToggle({
 }
 
 export function App() {
-  const locator = useVaultLocator();
+  const [selectedReview, setSelectedReview] = useState<string>();
+  const locator = useVaultLocator() ?? selectedReview;
   const { t, lang } = useT();
   const [identity, setIdentity] = useState<{
     authenticated: boolean;
@@ -366,6 +369,7 @@ export function App() {
                 }
               />
             )}
+            {section === "approvals" && isAdmin && <Approvals review={setSelectedReview} />}
             {section === "activity" && <ActivityView snapshot={snapshot} />}
             {section === "settings" && (
               <SettingsView snapshot={snapshot} sensitive={sensitive} />

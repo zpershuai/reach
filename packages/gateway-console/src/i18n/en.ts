@@ -1,5 +1,10 @@
 export const en = {
   vault: {
+    desktop: "Desktop unlock requests",
+    refresh: "Refresh",
+    empty: "No pending requests for you.",
+    expires: "Expires",
+    review: "Review",
     invalidSecret: "Enter an application password of 1 to 4096 UTF-8 bytes.",
     deadline: "Approval and use deadline",
     secret: "Application password",
@@ -66,6 +71,7 @@ export const en = {
       "An enabled administrator has no authenticator. Enable one in Settings → Account before exposing the console publicly.",
   },
   nav: {
+    approvals: "Approvals",
     gatewayStatus: "Gateway status",
     overview: "Overview",
     topology: "Topology",

@@ -9,7 +9,7 @@ Reach currently puts a private approval URL into the text of `credential_request
 - Prove URL presentation, navigation consent and response handling in Codex and ChatGPT with a harmless test page before enabling any desktop integration. Record unsupported clients separately.
 - Add MCP 2025-11-25 URL elicitation over Streamable HTTP. Accept the client's navigation decision within the original request budget and let the existing status flow track the longer browser interaction.
 - Pilot this with single-user OAuth clients for assigned `desktop/unlock` requests. Verify the initiating account against the designated, recently authenticated console admin. Keep password entry, encryption and approval on the trusted HTTPS page.
-- Offer compatibility and strict delivery policies. Preserve existing installations by default. In strict mode, unsupported paths cannot return the desktop link. Never send a form, repeat an interrupted request or switch back to text after attempting elicitation.
+- Choose an MCP Apps card, native URL interaction or authenticated inbox from session capabilities. Keep desktop links out of model responses.
 - Define the desktop host contract for URL-free receipts, cancellation, one-time use and independent desktop verification. Keep external adapter rollout separate from repository changes.
 
 ## Capabilities

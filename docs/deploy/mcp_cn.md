@@ -280,9 +280,7 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 在仓库根目录用 Node 24 运行 `node scripts/elicitation-probe.mjs`。在隔离的客户端配置里临时添加输出的回环地址，使用 Streamable HTTP，无需凭据。探针只接受不含 Origin 和 Authorization 的非浏览器 POST。测试远程客户端时使用独立、已获授权且仅限测试客户端访问的 HTTPS 测试入口。不要将探针接入生产路由。
 
-探针和 `required` 模式的 OAuth 主体对整个会话只协商 `2025-11-25`，即使客户端最初提出 `2025-06-18`。对照探针输出的 `offered` 和 `negotiated`，确认客户端后续请求采用协商版本，并声明 `elicitation.url`。仅发送空的 `elicitation` 对象或只声明 `form` 均无法启用 URL 提示。
-
-从 Gateway `0.12.3` 起，在服务端日志中用 `mcp.desktop.rejected` 的 `initializeDiagnosticId` 对应 `mcp.initialize` 的 `diagnosticId`。查看客户端类别（未识别时为 `other`）、`offered`、`negotiated`、`urlDeclared` 和 `urlCapable`。`url_capability_missing` 表示客户端未声明有效的 URL 能力，`grant_missing` 和 `approver_mismatch` 表示需核对 OAuth 授权与审批人绑定，`prepare_failed` 表示桌面准备失败，`navigation_incomplete` 表示弹窗交互未完成，无法据此断定客户端是否显示了弹窗。日志不包含原始客户端名称、令牌、审批链接或交互内容。
+探针使用 `2025-11-25` 验证 URL 提示。Gateway 保留双方支持的协议版本。从 Gateway `0.13.0` 起，核对 `mcp.initialize` 事件中的 `appCapable`、`negotiated`、`urlDeclared` 和 `urlCapable`。用 `mcp.desktop.rejected` 的 `initializeDiagnosticId` 对应初始化事件的 `diagnosticId`。核对 `grant_missing`、`approver_mismatch`、`prepare_failed` 或 `navigation_incomplete` 等原因。`navigation_incomplete` 无法证明用户是否见到弹窗。
 
 分别在 Codex 和 ChatGPT 用空参数调用 `probe_navigation`。检查访问前是否显示完整的 https://example.com/ 地址。确认客户端不会预取页面，浏览器环境独立，对话结果不含链接或网页数据。分开验证接受、拒绝、关闭和等待 25 秒超时。接受应在浏览器交互结束前返回。私下记录耗时和观察结果，缺少证据的路径标为未验证并保持禁用。完成后移除临时配置并停止探针。
 
@@ -292,11 +290,10 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 ### 桌面宿主协议
 
-为已验证的客户端设置[桌面审批入口](configuration_cn.md#桌面审批入口)。`required` 禁止不支持的路径获取链接，`prefer` 在缺少 URL 能力时可返回私密链接，`legacy` 保持原流程。发出提示后失败一律不降级。回滚前先移除严格模式下的桌面分配。
+[桌面审批入口](configuration_cn.md#桌面审批入口)按连接能力自动选择。测试 Claude App、Codex、ChatGPT 等客户端时，分别建立新会话并核对实际声明。名称和版本号不能证明组件支持。每个设备和目标只保留一个任务。先启动持续监视并确认资格。仅接受原调用返回的未过期回执，包含 `authorizationId`、`state=requested`、`expiresAt` 和 `approvalDelivery`。
 
-每个设备和准确目标只在内存保留一个任务。申请前启动持续监视并检查资格。只接受原调用返回的未过期 requested 回执，包含 authorizationId、expiresAt、state 和以下两个字段之一。
-
-- `approvalUrl` 必须匹配登记的 HTTPS 源、规范路径 `/console/#vault/` 和 64 位小写十六进制定位符。仅向原私密会话展示。
-- `approvalDelivery` 为 `elicitation` 表示客户端已展示导航提示，不索要链接或密码。回复可省略 content 或传空对象，拒绝其他输入。
+- `app` 表示客户端声明了 `extensions["io.modelcontextprotocol/ui"].mimeTypes` 包含 `text/html;profile=mcp-app`。卡片只打开受信控制台的固定路径 `/console/approvals`。若未显示，请手动打开同一列表。
+- `elicitation` 表示客户端接受了 URL 导航。拒绝或超时后不能自动重试。
+- `console` 表示请用户进入 Reach 控制台的「待审批」，核对设备、目标和客户端，再批准或拒绝。Agent 不得索取链接或密码。
 
 导航选择默认限时 25 秒。打开页面不会授予权限。提前打开时，页面会提示等待并自动查询，直到客户端确认或请求结束。访问令牌过期时，同一授权下有效且未使用的刷新令牌可保持待审批状态。再次调用前需刷新令牌，审批期限不变。仅指定管理员可批准一次使用且不保存。仅关闭网页仍保持待审批。轮询原请求，遇取消、到期、监视中断、手动解锁或目标变化时停止并撤销未使用的授权。状态为 granted 后再次核对原桌面仍锁定，最多调用一次。结果不明时只读复核。只有 consumed、outcome 为 success、retention 为 none 且独立确认原桌面已解锁并就绪后才报告成功。

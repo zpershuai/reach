@@ -3,7 +3,8 @@ import { credentialReply } from "./credential.js";
 import { actions, actionSchemas } from "../credential-contract.js";
 import { GatewayHttpError, SessionReplacedError } from "./gateway.js";
 import { InProcessGatewayClient, type EngineApi } from "./in-process.js";
-import { McpProtocol } from "./protocol.js";
+import { ApprovalProtocol, type ApprovalCard } from "./approval-card.js";
+import type { McpProtocol } from "./protocol.js";
 import { GrantAwareInvoker } from "./invoker.js";
 import { toolError, toolText } from "./result.js";
 import { credentialTools, deviceTools, staticDeviceScopedTools } from "./tools.js";
@@ -45,9 +46,9 @@ export class RemoteMcpServer {
   public receive(value: unknown): Promise<void> { return this.protocol.receive(value); }
 
   public constructor(private readonly engines: ReadonlyMap<string, EngineApi>, send: (message: Record<string, unknown>) => void, protocolVersion: string, clientLabel = "MCP client", mcpSessionId?: string,
-    private readonly clients: OwnedClients = new Map(), private readonly canMethod?: (method: string) => boolean, principalId?: string) {
+    private readonly clients: OwnedClients = new Map(), private readonly canMethod?: (method: string) => boolean, principalId?: string, private readonly card?: ApprovalCard) {
     this.caller = { type: "mcp-http", label: clientLabel, verified: false, mcpSessionId, ...(principalId ? { principalId } : {}) };
-    this.protocol = new McpProtocol(send, () => this.listTools(), params => this.callTool(params), undefined, {
+    this.protocol = new ApprovalProtocol(() => this.card && this.canMethod?.("credential.request") ? this.card : undefined, send, () => this.listTools(), params => this.callTool(params), undefined, {
       protocolVersion, listChanged: true, http: true,
       instructionsPrefix: "Use list_devices, then list_workspaces with deviceId to discover workspace names before file or process operations. If connecting, poll device_status after retryAfterMs, then call list_workspaces again. Use workspaces for file operations and processWorkspaces for process execution. Read revision before overwrite/edit and pass ifMatch. After any write timeout, re-read before another write. Use process_status with the same launchId and owned session after an uncertain launch. Close owned sessions when finished. ",
     });
@@ -65,7 +66,11 @@ export class RemoteMcpServer {
       return !method || !this.canMethod || this.canMethod(method);
     });
     if (this.canMethod?.("credential.request")) {
-      permitted.push(...credentialTools(true).map(tool=>({...tool,name:String(tool.name).replace(".","_")})));
+      for (const tool of credentialTools(true)) {
+        const name = String(tool.name).replace(".", "_");
+        const ui = this.card && name === "credential_request" ? { _meta: { ui: { resourceUri: this.card.uri } } } : {};
+        permitted.push({ ...tool, name, ...ui });
+      }
     }
     return [...permitted, {
       name: "device_status", description: "Observe a device connection without opening or canceling its session. Poll after retryAfterMs when connecting.",
@@ -150,7 +155,7 @@ export class RemoteMcpServer {
       if (!observeCredential && status.leaseExpiresAt && Date.parse(status.leaseExpiresAt) <= Date.now() + 60_000) await client.renew();
       if (action) {
         const reply = await api.credentials!.call(action, parameters, this.caller);
-        return credentialReply(action, parameters, reply);
+        return credentialReply(action, parameters, reply, this.card ? deviceId : undefined);
       }
       return await this.invoker.call(client, method!, parameters);
     } catch (cause) {

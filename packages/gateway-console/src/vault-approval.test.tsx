@@ -1,3 +1,4 @@
+import { Approvals } from "./Approvals";
 import { StrictMode } from "react";
 import { expect, it, vi } from "vitest";
 import { act, fireEvent, renderHook, render, screen, waitFor } from "@testing-library/react";
@@ -194,5 +195,27 @@ it.each(["rejected","lost"])("keeps unavailable reviews distinct from uncertain 
     fireEvent.click(await screen.findByText("Approve one use"));
     expect(await screen.findByRole("status")).toHaveTextContent(mode==="lost"?"Decision unconfirmed":"Review unavailable");
     expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("lists only the current approver's inbox and opens a review without a link", async () => {
+  const locator = "cd".repeat(32);
+  const review = vi.fn();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ requests: [{
+    locator, engineId: "lab", principalId: "oauth:example", target: "desktop-lab", expiresAt: Date.now() + 60000,
+  }] }));
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const page = render(<StrictMode><Approvals review={review} /></StrictMode>);
+    const button = await screen.findByRole("button", { name: "Review" });
+    expect(screen.getByText("desktop-lab")).toBeVisible();
+    expect(fetcher.mock.calls[0][0]).toBe("/api/console/vault/pending");
+    expect(fetcher.mock.calls[0][1].method).toBe("POST");
+    expect(page.container.innerHTML).not.toContain(locator);
+    expect(page.container.querySelector("input")).toBeNull();
+    expect(review).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(review).toHaveBeenCalledWith(locator);
+    page.unmount();
   } finally { vi.unstubAllGlobals(); }
 });

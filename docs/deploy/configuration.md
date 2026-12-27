@@ -183,20 +183,12 @@ File mode polls every two seconds for changed content. Unix `SIGHUP` requests im
 
 ## Desktop approval delivery
 
-On the Gateway, set `REACH_DESKTOP_APPROVAL` to a JSON array of unique OAuth principal and mode pairs. Leave it unset to preserve private links. Malformed pairs and duplicate principals fail startup. Example shell setting for a dedicated single-user client:
+Gateway `0.13.0` selects the desktop approval interface from the standard capabilities of each connection. No mode setting is needed. The Gateway ignores the former `REACH_DESKTOP_APPROVAL` variable. Remove it from deployment settings when convenient. Update the desktop host to recognize all three link-free receipts before upgrading. Existing assignments remain in effect. OAuth grants must be bound to the designated administrator. Restrict desktop assignments to verified single-user clients.
 
-```sh
-export REACH_DESKTOP_APPROVAL='[["oauth:example-client","required"]]'
-```
+| First matching capability | Approval interface |
+| --- | --- |
+| HTTP MCP Apps with HTML support | In-chat card opens Approvals in the console |
+| Bound OAuth session using 2025-11-25 with URL capability | Native URL prompt |
+| Other authorized paths including bundled stdio and direct control | Open Approvals in Reach Console manually |
 
-Replace the principal with the stable ID from Clients. Keep the real setting private. The delivery policy applies to assigned `desktop/unlock` requests.
-
-With `required`, **every tool on this principal’s HTTP MCP connection** uses `2025-11-25`, the latest revision with an `initialize` handshake. A client offering an older revision must switch or disconnect. Use a dedicated principal to avoid disrupting other clients. `legacy` and `prefer` preserve negotiation of older revisions.
-
-| Mode | November HTTP with URL capability | Unsupported client or direct control |
-| --- | --- | --- |
-| legacy (default) | Private link | Private link |
-| prefer | URL prompt | Private link |
-| required | URL prompt | Unavailable before preparation |
-
-First [qualify the client](mcp.md#test-url-navigation-without-credentials), update the desktop host, verify fresh OAuth consent and confirm the same administrator is assigned. Set the response timeout for navigation consent only (default 25 seconds). Browser approval and use retain their own deadlines. To roll back a strict deployment, remove the desktop assignment first, drain pending work and verify access is denied before changing the setting. Preserve the upgraded database. A binary downgrade requires a compatible pre-upgrade backup.
+All paths require a recently authenticated designated administrator and explicit approval for one use without saving. No second prompt or link follows declined or interrupted navigation. If rendering fails, review the same card request in the inbox. [Qualify the client](mcp.md#test-url-navigation-without-credentials) before use. Before downgrading, remove desktop assignments, drain outstanding requests and review the older policy.

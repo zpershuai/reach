@@ -89,7 +89,7 @@ export function staticDeviceScopedTools(): readonly Record<string, unknown>[] {
 export function credentialTools(withDevice: boolean) {
   const definitions = {
     request: [
-      "Request private approval for one registered operation. For approvalDelivery=elicitation the client presents the page. Do not request a link. Otherwise present approvalUrl privately. Navigation alone grants nothing. Check status. Never ask for a secret in chat.",
+      "Request private approval for one registered operation. Desktop unlock is single-use. For approvalDelivery app use the card, for elicitation use the client prompt, for console direct the user to Reach Console → Approvals. Never request a link or secret. Keep watching and poll credential_status for the original request until granted, cancelled or expired. Never resubmit automatically. Only non-desktop operations may return a private approvalUrl.",
       ["consumerId", "operation", "target"],
     ],
     status: ["Check an owned authorization after approval or an uncertain result.", ["authorizationId"]],

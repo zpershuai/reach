@@ -6,16 +6,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ConsoleStore } from "./store.js";
 import { ClientAccess } from "./client-access.js";
-import { CredentialPolicy, desktopDelivery, signingKey } from "./credential-policy.js";
+import { CredentialPolicy, signingKey } from "./credential-policy.js";
 import { createGateway } from "../gateway.js";
-
-test("desktop approval policy is opt-in, unambiguous and restricted to OAuth principals", () => {
-  assert.equal(desktopDelivery().size, 0);
-  assert.equal(desktopDelivery('[["oauth:example-client","required"]]').get("oauth:example-client"), "required");
-  for (const invalid of ["", "{}", '[["client:x","required"]]', '[["oauth:x","allow"]]',
-      '[["oauth:x","required"],["oauth:x","legacy"]]', '[["oauth:x","prefer",1]]'])
-    assert.throws(() => desktopDelivery(invalid), /REACH_DESKTOP_APPROVAL/);
-});
 
 test("vault starts disabled and refuses readable signing keys", () => {
   const dir = mkdtempSync(join(tmpdir(), "reach-key-"));

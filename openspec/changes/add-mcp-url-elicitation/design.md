@@ -24,19 +24,9 @@ Use an isolated test server with a synthetic tool and an inert HTTPS page. It mu
 
 Implement the [2025-11-25 request model](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) first. It fits Reach's existing session ownership and separates opening the page from waiting for approval. The [2026-07-28 model](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation) requires a different multi-round-trip contract and safe resumption of the original request. Do not advertise it. Avoid an error that prompts the host to retry the original creation call. A capability flag alone cannot qualify a client.
 
-### 2. Choose delivery before creating an authorization
+### 2. Select the interface from session capabilities
 
-Use operator-controlled Gateway configuration keyed by stable authenticated principal, with explicit enrollment for dedicated single-user OAuth clients. Validate the configuration on startup and reject malformed entries. Enforce the decision at the shared credential boundary, including direct `/session/credential` requests. Only the in-process HTTP MCP path can supply a trusted elicitation channel. Reject user-supplied channel, URL, identity or policy fields.
-
-| Desktop policy | Eligible November HTTP with URL support | Unsupported transport or capability |
-| --- | --- | --- |
-| legacy (default) | Existing private link | Existing private link |
-| prefer | Elicitation | Existing private link |
-| required | Elicitation | Safe failure before preparation |
-
-The required principal supports only the latest handshake revision, 2025-11-25, for its entire HTTP MCP session. An older offer receives that revision and the client must switch or disconnect. A June offer with a URL capability alone cannot enable prompts on a June session. Other principals still negotiate their requested supported version.
-
-For URL delivery, fail closed on missing or inconsistent identity even in prefer mode. Require an assigned target and valid single-user binding before preparation. Use the existing safe credential failure vocabulary and give capability guidance in tool descriptions. Changing tools/list descriptions alone cannot enforce the policy. A host that must exclude links from model context needs required mode. Prefer permits a client to omit the capability.
+Use a standard MCP Apps HTML resource when advertised. It may open only the fixed console inbox after a click. Otherwise use native URL navigation for eligible November OAuth connections or direct users to the authenticated inbox. Preserve negotiated revisions. Reject unbound or mismatched OAuth requests before preparation. Never return a desktop review link as text and never switch paths after a prompt.
 
 ### 3. Verify the account throughout the interaction
 
@@ -73,7 +63,7 @@ On refusal, dismissal, protocol failure, pending disconnect or expiry, settle th
 
 ### 6. Upgrade the desktop host contract independently
 
-Document a discriminated receipt for the external `reach-desktop` integration. Validate origin at the trusted Gateway before sending the URL. The legacy helper continues to validate its own link. The elicited branch validates the delivery marker, request reference, deadline and local binding without asking for a link. Keep the original job in memory. No chat invitation is generated for that branch.
+Use approvalDelivery values app, elicitation and console. Opening a card or page cannot grant use.
 
 Retain one active job per target, continuous observation, cancellation priority, same-target preflight before one invocation and independent confirmation of a successful, unretained result. Use a synthetic host fixture in this repository. An external helper that still requires a URL must remain on legacy delivery until separately updated and verified.
 
@@ -83,12 +73,12 @@ Retain one active job per target, continuous observation, cancellation priority,
 - Slow navigation or proxy buffering defeats the response budget → verify time to first event through the actual proxy and measure prompt response separately from human approval. Never hold the call for password entry.
 - A caller shares an OAuth grant → exclude shared hosts from enrollment. A grant subject alone cannot prove who is at a shared terminal.
 - Loss of the final response after acceptance → do not retry creation or use. Reconcile only with a known original reference, otherwise let the request expire.
-- Legacy fallback exposes a link to the model → use required mode for the desktop pilot after client qualification.
+- If rendering fails, the same prepared card request remains in the authenticated inbox.
 
 ## Migration Plan
 
 1. Run the harmless probe first. Keep unsupported or unverified paths disabled. Keep actual reports outside version control.
 2. Apply an additive nullable binding migration. Preserve old tokens and policies without backfilling identities. Run transport and credential regressions with legacy defaults.
 3. Use fresh OAuth consent for the pilot. Existing reapproval replaces policy and clears assignments, so review and restore only intended permissions and assignments before testing. Validate the external host against the synthetic contract.
-4. Enable required mode for a qualified pilot principal and verify acceptance, denial, cancellation, timeout and single-use success in isolation.
-5. To roll back, stop new pilot requests, revoke or expire pending work and verify cleanup. Disable the pilot assignment before reverting if text delivery is prohibited. Leave the additive column in place. Restore legacy delivery only where explicitly permitted.
+4. Verify all advertised interfaces, denial, cancellation, timeout and single use with a qualified pilot.
+5. Stop new requests, revoke pending work and withdraw the desktop assignment before reverting to an earlier release.

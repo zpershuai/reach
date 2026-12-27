@@ -1,4 +1,4 @@
-import { desktopDelivery, signingKey } from "./console-api/credential-policy.js";
+import { signingKey } from "./console-api/credential-policy.js";
 import { parseUpdateConfig } from "./gateway-update.js";
 import { createGateway } from "./gateway.js";
 import { readFileSync } from "node:fs";
@@ -50,7 +50,6 @@ function start(): void {
   }
   const gateway = createGateway({
     desktopTestEngine: process.env.REACH_DESKTOP_TEST_ENGINE,
-    desktopApproval: desktopDelivery(process.env.REACH_DESKTOP_APPROVAL),
     credentialSigningKey: signingKey(process.env.REACH_VAULT_SIGNING_KEY_FILE),
     console: parseConsoleConfig(process.env, host, port),
     update,

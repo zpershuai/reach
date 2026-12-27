@@ -1,6 +1,11 @@
 import type { Messages } from "./en";
 export const zhCN: Messages = {
   vault: {
+    desktop: "桌面解锁申请",
+    refresh: "刷新",
+    empty: "当前没有需要你审批的申请。",
+    expires: "申请截止时间",
+    review: "核对申请",
     invalidSecret: "请输入应用密码，UTF-8 编码后须为 1 至 4096 字节。",
     deadline: "审批及使用截止时间",
     secret: "应用密码",
@@ -65,6 +70,7 @@ export const zhCN: Messages = {
     adminTotpWarning: "有启用的管理员尚未开启身份验证器。公网暴露控制台前，请在 设置 → 账号 中开启。",
   },
   nav: {
+    approvals: "待审批",
     gatewayStatus: "Gateway 状态",
     overview: "概览",
     topology: "拓扑",

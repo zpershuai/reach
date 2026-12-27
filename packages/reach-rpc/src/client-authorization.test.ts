@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { desktopDelivery } from "./console-api/credential-policy.js";
 import { credentialDigest } from "./console-api/credentials.js";
 import { credentialMethods } from "./credential-contract.js";
 import { createHash,generateKeyPairSync,randomUUID } from "node:crypto";
@@ -27,7 +26,7 @@ const demoInventory = [demoKey, { ...demoKey, source: "managed" }].map(k => ({ .
 const owner = "c".repeat(48);
 const engineTokens = { "engine-a": "e".repeat(48), "engine-b": "f".repeat(48) };
 
-async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "prefer" | "required"; desktopTestEngine?: string; vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
+async function fixture(options: { maxSessions?: number; desktopTestEngine?: string; vault?: boolean; realClock?: boolean; skills?: boolean; holdSkill?: Promise<void>; executorLifetime?: number } = {}) {
   // macOS can alias TMPDIR through /var. Engine skill roots must be canonical.
   const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "reach-scoped-clients-"));
   let now = Date.now();
@@ -49,7 +48,6 @@ async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "p
   const diagnostics: string[] = [];
   const gateway = createGateway({
     desktopTestEngine: options.desktopTestEngine,
-    desktopApproval: desktopDelivery(options.delivery && JSON.stringify([["oauth:example-client", options.delivery]])),
     mcp: { maxSessions: options.maxSessions, sessionIdleMs: options.desktopTestEngine ? 300 : undefined },
     credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined,
     logger: line => { if (line.includes('"event":"mcp.')) diagnostics.push(line); },
@@ -145,13 +143,13 @@ async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "p
     const baseHeaders = { ...headers(token), accept: "application/json, text/event-stream" };
     const initialized = await fetch(url + "/mcp", { method: "POST", headers: baseHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion, capabilities, clientInfo } }) });
     assert.equal(initialized.status, 200, await initialized.clone().text());
-    const { result } = await initialized.json() as { result: { protocolVersion: string } };
+    const { result } = await initialized.json() as { result: { protocolVersion: string; capabilities: Record<string, unknown> } };
     const sessionHeaders = { ...baseHeaders, "mcp-session-id": initialized.headers.get("mcp-session-id")!, "mcp-protocol-version": result.protocolVersion };
     let id = 1;
     const request = (method: string, params?: unknown) => fetch(url + "/mcp", { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) });
     const notified = await fetch(url + "/mcp", { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
     assert.equal(notified.status, 202);
-    return { request, initializeId: initialized.headers.get("x-reach-diagnostic-id"), tool: (name: string, args: unknown = {}) => request("tools/call", { name, arguments: args }),
+    return { request, serverCapabilities: result.capabilities, initializeId: initialized.headers.get("x-reach-diagnostic-id"), tool: (name: string, args: unknown = {}) => request("tools/call", { name, arguments: args }),
       get lastRequestId() { return id; }, sessionHeaders };
   };
   return { directory, url, clients, diagnostics, events: gateway.events!, forwarded, post, status, waitFor, engine, rpc, mcp, consoleCall, setup, advance: (ms: number) => { now += ms; },
@@ -987,9 +985,10 @@ test("desktop test keeps the original HTTP session through delayed approval", as
     await f.engine();
     f.advance(100);
     simulated += 100;
-    const { authorizationId, approvalUrl, expiresAt } = await call("request", args);
+    const { authorizationId, approvalDelivery, expiresAt } = await call("request", args);
+    assert.equal(approvalDelivery, "console");
     assert.equal(expiresAt, simulated + 1800000);
-    const locator = approvalUrl.split("/").pop();
+    const [{ locator }] = (await f.consoleCall("vault/pending", {})).requests;
     const review = await f.consoleCall("vault/lookup", { locator });
     assert.equal(review.scope.useUntil, expiresAt);
     f.advance(190000);
@@ -1211,8 +1210,8 @@ test("automatic OAuth access follows live registration and filters workspaces, g
 
 const unlock = { consumerId: "desktop", operation: "unlock", target: "desktop-lab" };
 const unlockArgs = { deviceId: "engine-a", ...unlock };
-async function desktopClient(t: import("node:test").TestContext, delivery: "legacy" | "prefer" | "required", connect = true) {
-  const f = await fixture({ delivery, vault: true, desktopTestEngine: "engine-a" });
+async function desktopClient(t: import("node:test").TestContext, connect = true) {
+  const f = await fixture({ vault: true, desktopTestEngine: "engine-a" });
   t.after(() => f.close());
   await f.setup();
   const store = new ConsoleStore(f.directory);
@@ -1232,7 +1231,7 @@ async function desktopClient(t: import("node:test").TestContext, delivery: "lega
     ...params, principalId: id, engineId: "engine-a", approverId: 1, revision: "ab".repeat(32),
     keyId: createHash("sha256").update(Buffer.alloc(32, 17)).digest("hex"),
   });
-  const c = await f.mcp(token, true, delivery === "required" ? "2025-06-18" : "2025-11-25");
+  const c = await f.mcp(token, true);
   if (connect) {
     const cold = await c.tool("credential_request", unlockArgs);
     assert.match(await cold.text(), /connecting/);
@@ -1270,18 +1269,18 @@ async function desktopClient(t: import("node:test").TestContext, delivery: "lega
 }
 
 test("private desktop diagnostics correlate the failing call with its own negotiation and redact client data", async t => {
-  const { f, token, issue, start } = await desktopClient(t, "required");
-  const form = await f.mcp(token, false, "2025-06-18", { name: "Claude-Code", version: "sentinel" },
+  const { f, token, issue, start } = await desktopClient(t);
+  const form = await f.mcp(issue("unbound-form", null), false, "2025-06-18", { name: "Claude-Code", version: "sentinel" },
     { elicitation: { form: { password: "sentinel" } } });
   const unbound = await f.mcp(issue("unbound", null), true, "sentinel", { name: "Claude-Code sentinel", version: "sentinel" });
   const events = () => f.diagnostics.map(line => JSON.parse(line));
   assert.deepEqual(events().slice(-2), [
     { event: "mcp.initialize", diagnosticId: form.initializeId, client: "claude", offered: "2025-06-18",
-      negotiated: "2025-11-25", urlDeclared: false, urlCapable: false },
+      negotiated: "2025-06-18", urlDeclared: false, urlCapable: false, appCapable: false },
     { event: "mcp.initialize", diagnosticId: unbound.initializeId, client: "other", offered: "other",
-      negotiated: "2025-11-25", urlDeclared: true, urlCapable: true },
+      negotiated: "2025-11-25", urlDeclared: true, urlCapable: true, appCapable: false },
   ]);
-  for (const [client, reason] of [[form, "url_capability_missing"], [unbound, "grant_missing"]] as const) {
+  for (const [client, reason] of [[form, "grant_missing"], [unbound, "grant_missing"]] as const) {
     const response = await client.tool("credential_request", unlockArgs);
     const body = await response.text();
     assert.match(body, /CREDENTIAL_UNAVAILABLE/);
@@ -1301,19 +1300,18 @@ test("private desktop diagnostics correlate the failing call with its own negoti
   assert.doesNotMatch(JSON.stringify(f.events.replay(0)), /url_capability_missing|grant_missing|navigation_incomplete/);
 });
 
-test("required desktop delivery has no legacy ingress bypass or effect on login", async t => {
-  const { f, c, token, issue } = await desktopClient(t, "required");
+test("desktop approval preserves negotiation and protects direct requests without affecting login", async t => {
+  const { f, c, token, issue } = await desktopClient(t);
   const legacy = await f.mcp(token);
-  assert.equal(legacy.sessionHeaders["mcp-protocol-version"], "2025-11-25");
+  assert.equal(legacy.sessionHeaders["mcp-protocol-version"], "2025-06-18");
   assert.equal(c.sessionHeaders["mcp-protocol-version"], "2025-11-25");
   const march = await f.mcp(token, true, "2025-03-26");
-  assert.equal(march.sessionHeaders["mcp-protocol-version"], "2025-11-25");
+  assert.equal(march.sessionHeaders["mcp-protocol-version"], "2025-03-26");
   const stale = await fetch(f.url + "/mcp", {
     method: "POST", headers: { ...c.sessionHeaders, "mcp-protocol-version": "2025-06-18" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
   });
   assert.equal(stale.status, 400);
-  assert.match(await (await legacy.tool("credential_request", unlockArgs)).text(), /CREDENTIAL_UNAVAILABLE/);
   const unbound = await f.mcp(issue("legacy", null), true);
   assert.match(await (await unbound.tool("credential_request", unlockArgs)).text(), /CREDENTIAL_UNAVAILABLE/);
   assert.match(await (await c.tool("credential_request", { ...unlockArgs, subject: 1 })).text(), /INVALID_PARAMS/);
@@ -1321,13 +1319,15 @@ test("required desktop delivery has no legacy ingress bypass or effect on login"
   assert.equal(JSON.parse(f.diagnostics.at(-1)!).reason, "policy_denied");
   const { sessionId } = await f.status(token);
   const direct = await f.post(token, "/session/credential?engineId=engine-a", { sessionId, action: "request", params: unlock });
-  assert.deepEqual(await direct.json(), { error: "CREDENTIAL_UNAVAILABLE" });
-  assert.equal(f.forwarded.length, 0);
+  const receipt = await direct.json() as Record<string, unknown>;
+  assert.equal(receipt.approvalDelivery, "console");
+  assert.equal(receipt.approvalUrl, undefined);
+  assert.equal(f.forwarded.length, 2);
   assert.match(await (await c.tool("credential_request", { deviceId: "engine-a", ...login })).text(), /approvalUrl/);
 });
 
 test("dedicated OAuth prompt binds both the reply and handle to one grant", async t => {
-  const { f, c, issue, start } = await desktopClient(t, "required");
+  const { f, c, issue, start } = await desktopClient(t);
   const other = issue("other", 1);
   const { locator, answer, cancel, finish } = await start();
   assert.equal((await cancel(other)).status, 202);
@@ -1351,7 +1351,7 @@ test("dedicated OAuth prompt binds both the reply and handle to one grant", asyn
 });
 
 test("cancelling the original call revokes the pending authorization once without closing SSE first", async t => {
-  const { f, start } = await desktopClient(t, "required");
+  const { f, start } = await desktopClient(t);
   const { cancel, answer, finish } = await start();
   assert.equal((await cancel()).status, 202);
   assert.equal(await finish(), "CREDENTIAL_UNAVAILABLE");
@@ -1361,7 +1361,7 @@ test("cancelling the original call revokes the pending authorization once withou
 });
 
 test("early approval page can retry only after navigation is accepted", async t => {
-  const { f, start } = await desktopClient(t, "required");
+  const { f, start } = await desktopClient(t);
   const { locator, answer, finish } = await start();
   assert.deepEqual(await f.consoleCall("vault/lookup", { locator }), { state: "awaiting_navigation" });
   assert.equal((await answer({ action: "accept" })).status, 202);
@@ -1372,7 +1372,7 @@ test("early approval page can retry only after navigation is accepted", async t 
 });
 
 test("pending approval survives access expiry until the same grant refreshes", async t => {
-  const { f, c, start, store } = await desktopClient(t, "required");
+  const { f, c, start, store } = await desktopClient(t);
   const refresh_token = randomUUID();
   store.db.prepare(`INSERT INTO oauth_tokens(digest,kind,client_id,family,expires_at,subject_id)
     VALUES (?,'refresh','example-client','original',?,1)`).run(credentialDigest(refresh_token), Date.now() + 3600000);
@@ -1396,10 +1396,8 @@ test("pending approval survives access expiry until the same grant refreshes", a
   await f.waitFor(async () => f.forwarded.some(m => m.method === "credential.revoke"));
 });
 
-test("prefer falls back only before preparation, never after receiving a reply", async t => {
-  const { f, token, start } = await desktopClient(t, "prefer");
-  const legacy = await f.mcp(token);
-  assert.match(await (await legacy.tool("credential_request", unlockArgs)).text(), /approvalUrl/);
+test("unsuccessful URL navigation never creates a second approval path", async t => {
+  const { f, token, start } = await desktopClient(t);
   for (const result of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { field: "sentinel" } }]) {
     const p = await start();
     assert.equal((await p.answer(result)).status, 202);
@@ -1408,13 +1406,14 @@ test("prefer falls back only before preparation, never after receiving a reply",
   const last = await start();
   await last.reader.cancel();
   await f.waitFor(async () => f.forwarded.filter(m => m.method === "credential.revoke").length === 4);
-  assert.equal(f.forwarded.filter(m => m.method === "credential.prepare").length, 10);
+  assert.equal(f.forwarded.filter(m => m.method === "credential.prepare").length, 8);
+  assert.deepEqual((await f.consoleCall("vault/pending", {})).requests, []);
   assert.equal(f.forwarded.some(m => m.method === "credential.deposit"), false);
 });
 
 for (const update of ["disabled=1", "role='user'"]) {
   test("pending navigation stops on loss of admin eligibility " + update, async t => {
-    const { start, store, f } = await desktopClient(t, "required");
+    const { start, store, f } = await desktopClient(t);
     const prompt = await start();
     store.db.exec("UPDATE users SET " + update + " WHERE id=1");
     assert.equal(await prompt.finish(), "CREDENTIAL_UNAVAILABLE");
@@ -1423,8 +1422,8 @@ for (const update of ["disabled=1", "role='user'"]) {
   });
 }
 
-test("required policy blocks bundled stdio before preparation and rollback removes access first", async t => {
-  const { f, token } = await desktopClient(t, "required", false);
+test("bundled stdio uses the same console inbox and honors revoked assignments", async t => {
+  const { f, token } = await desktopClient(t, false);
   const replies: Record<string, any>[] = [];
   const devices = [{ id: "fixture", engineId: "engine-a", gatewayUrl: f.url, controllerToken: token }];
   const server = new McpServer(
@@ -1441,24 +1440,69 @@ test("required policy blocks bundled stdio before preparation and rollback remov
     await f.waitFor(async () => (await f.status(owner)).status === "wanted");
     await f.engine();
     await selected;
-    assert.equal(await tool(3, "credential.request", unlock), "CREDENTIAL_UNAVAILABLE");
-    assert.equal(f.forwarded.length, 0);
+    const receipt = JSON.parse(await tool(3, "credential.request", unlock));
+    assert.equal(receipt.approvalDelivery, "console");
+    assert.equal(receipt.approvalUrl, undefined);
+    assert.equal(f.forwarded.length, 2);
     const { assignments } = await f.consoleCall("vault/assignments");
     const entry = assignments.find((a: { operation: string }) => a.operation === "unlock");
     await f.consoleCall("vault/assignments", { id: entry.id }, "DELETE");
     assert.equal(await tool(4, "credential.request", unlock), "PERMISSION_DENIED");
     assert.match(await tool(5, "credential.request", login), /approvalUrl/);
-    assert.equal(f.forwarded.length, 2);
+    assert.equal(f.forwarded.filter(m => m.method === "credential.prepare").length, 4);
+    assert.deepEqual((await f.consoleCall("vault/pending", {})).requests, []);
   } finally { await server.shutdown(); }
 });
 
-for (const delivery of ["legacy", "prefer"] as const) {
-  test(delivery + " keeps June even when URL support is declared", async t => {
-    const { f, token } = await desktopClient(t, delivery);
-    const c = await f.mcp(token, true, "2025-06-18");
-    assert.equal(c.sessionHeaders["mcp-protocol-version"], "2025-06-18");
-    const result = await c.tool("credential_request", unlockArgs);
-    assert.equal(result.headers.get("content-type"), "application/json");
-    assert.match(await result.text(), /approvalUrl/);
+const appExtension = { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } };
+for (const [label, version, capabilities, delivery] of [
+  ["unknown", "2025-11-25", { extensions: appExtension, elicitation: { url: {} } }, "app"],
+  ["desktop", "2025-06-18", { extensions: appExtension }, "app"],
+  ["claude", "2025-11-25", { elicitation: { form: {} } }, "console"],
+  ["codex", "2025-06-18", { elicitation: { url: {} } }, "console"],
+  ["chatgpt", "2025-11-25", { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: "text/html;profile=mcp-app" } } }, "console"],
+] as const) {
+  test("desktop delivery follows negotiated capabilities for " + label, async t => {
+    const { f, token, issue } = await desktopClient(t);
+    const c = await f.mcp(token, false, version, { name: label, version: "1" }, capabilities);
+    const list = (await (await c.request("tools/list")).json() as any).result.tools;
+    const ui = list.find((tool: any) => tool.name === "credential_request")._meta?.ui;
+    assert.equal(!!c.serverCapabilities.resources, delivery === "app");
+    assert.equal(!!ui, delivery === "app");
+    if (ui) {
+      const resources = (await (await c.request("resources/list")).json() as any).result.resources;
+      assert.equal(resources.length, 1);
+      assert.equal(resources[0].uri, ui.resourceUri);
+      const read = (await (await c.request("resources/read", { uri: ui.resourceUri })).json() as any).result.contents[0];
+      assert.equal(read.mimeType, "text/html;profile=mcp-app");
+      assert.match(read.text, /https:\/\/gateway\.example\.com\/console\/approvals/);
+      assert.doesNotMatch(read.text, /#vault|authorizationId|approvalUrl|desktop-lab/);
+      const other = await c.request("resources/read", { uri: "ui://unknown/test" });
+      assert.ok((await other.json() as any).error);
+    }
+    const response = await c.tool("credential_request", unlockArgs);
+    assert.equal(response.headers.get("content-type"), "application/json");
+    const result = (await response.json() as any).result;
+    const receipt = JSON.parse(result.content[0].text);
+    assert.equal(receipt.approvalDelivery, delivery);
+    assert.equal(receipt.approvalUrl, undefined);
+    assert.deepEqual(result.structuredContent, ui ? {
+      deviceId: unlockArgs.deviceId, expiresAt: receipt.expiresAt, approvalDelivery: "app",
+    } : undefined);
+    const { requests } = await f.consoleCall("vault/pending", {});
+    assert.equal(requests.length, 1);
+    const [{ locator }] = requests;
+    assert.ok(locator);
+    assert.ok(!JSON.stringify([result, f.diagnostics, f.events.replay(0)]).includes(locator));
+    const ref = { deviceId: unlockArgs.deviceId, authorizationId: receipt.authorizationId };
+    const other = await f.mcp(issue("different", 1));
+    assert.match(await (await other.tool("credential_status", ref)).text(), /CREDENTIAL_NOT_FOUND/);
+    const review = await f.consoleCall("vault/lookup", { locator });
+    assert.equal(review.canSave || review.canReuse, false);
+    assert.equal(review.scope.mode, "once");
+    await f.consoleCall("vault/decision", { locator, revision: review.revision, action: "approve", payload: "11".repeat(49) });
+    assert.deepEqual((await f.consoleCall("vault/pending", {})).requests, []);
+    assert.match(await (await c.tool("credential_status", ref)).text(), /handle/);
+    assert.equal(f.forwarded.filter(m => m.method === "credential.deposit").length, 1);
   });
 }
