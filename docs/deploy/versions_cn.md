@@ -2,7 +2,9 @@
 
 [English](versions.md) | 简体中文
 
-MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.6.1`、Gateway `0.14.0` 和独立 stdio MCP Connector `0.6.1`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
+MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.6.2`、Gateway `0.14.0` 和独立 stdio MCP Connector `0.6.1`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
+
+Engine `0.6.2` 修复了 Gateway `0.14.0` 发起桌面审批时的租约检查。桌面待审批请求可跨多次续租。提交和使用凭据仍受当前租约约束。
 
 Gateway `0.14.0` 自动续租桌面待审批会话，最长 30 分钟。控制台模式返回固定的待审批页面链接。Agent 可识别 Engine 会话超时。升级前请检查 Linux Vault 的等待上限。
 
@@ -50,7 +52,7 @@ Gateway `0.4.0` 新增 MCP OAuth 授权，支持动态客户端注册、S256 PKC
 
 | 组合 | 状态 | 限制与可见结果 |
 | --- | --- | --- |
-| Gateway 0.14.0 + Engine 0.6.1 + stdio MCP 0.6.1 | 支持（当前） | 配置技能目录并授权后，选择设备并刷新工具列表即可使用技能。HTTP MCP 随 Gateway 更新。 |
+| Gateway 0.14.0 + Engine 0.6.2 + stdio MCP 0.6.1 | 支持（当前） | 配置技能目录并授权后，选择设备并刷新工具列表即可使用技能。HTTP MCP 随 Gateway 更新。 |
 | Gateway 0.7.x + Engine 0.3.x | 支持 | 动态工作区、generation 撤销、执行许可列表全部可用 |
 | Gateway 0.7.x + Engine 0.2.x | 支持，降级 | 文件读写正常；Engine 不上报 generation，只有移除工作区才撤销 grant；不支持工作区文件热重载 |
 | Gateway 0.5–0.6 + Engine 0.3.x | 兼容，不推荐 | 文件读写正常；原名更换根目录后旧写入/执行 grant 最长仍可使用 5 分钟。先升级 Gateway |
@@ -89,7 +91,7 @@ MCP 初始化响应的 `serverInfo.version` 返回当前 MCP 产物版本。所�
   "mcpVersion": "0.6.1",
   "deviceId": "engine-a",
   "gatewayVersion": "0.14.0",
-  "engineVersion": "0.6.1"
+  "engineVersion": "0.6.2"
 }
 ```
 

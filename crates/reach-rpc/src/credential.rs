@@ -38,6 +38,11 @@ pub struct Binding {
     pub retain_until: u64,
 }
 impl Binding {
+    pub(crate) fn desktop_wait_ms(&self) -> Option<u64> {
+        (self.mode == "pending" && self.consumer_id == "desktop" && self.operation == "unlock")
+            .then_some(30 * 60 * 1000)
+    }
+
     pub fn context(&self) -> String {
         serde_json::json!([
             "reach-vault-v1",

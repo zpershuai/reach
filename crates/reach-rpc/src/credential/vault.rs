@@ -100,12 +100,7 @@ impl Vault {
         ))
     }
     fn prepare_timeout(&self, scope: &Binding) -> u64 {
-        if scope.consumer_id == "desktop" && scope.operation == "unlock" && scope.mode == "pending"
-        {
-            30 * 60 * 1000
-        } else {
-            300_000
-        }
+        scope.desktop_wait_ms().unwrap_or(300_000)
     }
 
     pub fn new(authority: String) -> Self {

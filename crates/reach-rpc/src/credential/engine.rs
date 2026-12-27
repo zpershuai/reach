@@ -214,9 +214,8 @@ fn local_dispositions_preserve_unknown_use() {
     );
 }
 
-#[test]
-fn credential_authority_precedes_ipc() {
-    use crate::{runtime::SessionContext, Permission, SessionDispatcher, WorkspaceFilesystem};
+#[cfg(test)]
+fn enrollment_fixture() -> (Enrollment, Value) {
     let f: Value = serde_json::from_str(include_str!(
         "../../../../fixtures/credential-envelope.json"
     ))
@@ -239,6 +238,13 @@ fn credential_authority_precedes_ipc() {
             target: "https://login.example.test/".into(),
         }],
     };
+    (conf, f["command"].clone())
+}
+
+#[test]
+fn credential_authority_precedes_ipc() {
+    use crate::{runtime::SessionContext, Permission, SessionDispatcher, WorkspaceFilesystem};
+    let (conf, cmd) = enrollment_fixture();
     let mut registry = crate::default_registry();
     install(&mut registry, Arc::new(conf));
     let run = |session: &str, params: Value, permission: Option<Permission>| {
@@ -252,7 +258,6 @@ fn credential_authority_precedes_ipc() {
             .dispatch(&mut ctx, &req, 1900000000000)
             .unwrap_err()
     };
-    let cmd = f["command"].clone();
     assert_eq!(
         run("session-a", cmd.clone(), None),
         "CREDENTIAL_UNAVAILABLE"
@@ -274,4 +279,86 @@ fn credential_authority_precedes_ipc() {
     let mut altered = cmd;
     altered["signature"] = Value::String("00".repeat(64));
     assert_eq!(run("session-a", altered, None), "PERMISSION_DENIED");
+}
+
+#[test]
+fn desktop_prepare_spans_renewals_but_use_requires_the_live_lease() {
+    use super::vault::{Now, Vault};
+    use crate::{runtime::SessionContext, SessionDispatcher, WorkspaceFilesystem};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+
+    let (mut conf, fixture) = enrollment_fixture();
+    let mut cmd: Command = serde_json::from_value(fixture).unwrap();
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+    conf.gateway_key = hex(signer.public_key().as_ref());
+    cmd.scope.consumer_id = "desktop".into();
+    cmd.scope.operation = "unlock".into();
+    conf.consumers[0].consumer_id = cmd.scope.consumer_id.clone();
+    conf.consumers[0].operation = cmd.scope.operation.clone();
+    let mut registry = crate::default_registry();
+    install(&mut registry, Arc::new(conf.clone()));
+    let session = cmd.scope.session_id.clone();
+    let mut dispatcher = SessionDispatcher::new(session.clone(), registry, Duration::from_secs(1));
+    let now = Now::current();
+    let start = now.ms as i64;
+    let mut ws = WorkspaceFilesystem::new(Default::default());
+    let mut ctx = SessionContext::new(session.clone(), start + 300_000, start, &mut ws);
+    let (engine, vault) = UnixStream::pair().unwrap();
+    ctx.vault_socket = Some(engine);
+    let worker = std::thread::spawn(move || {
+        let mut ledger = Vault::default();
+        let epoch = nonce().unwrap();
+        for _ in 0..2 {
+            let LocalRequest::Rpc { request } = recv(&vault).unwrap();
+            let reg = conf.authorize(&request).unwrap();
+            let result = ledger.exchange(&epoch, request, reg, now).unwrap();
+            send(&vault, &LocalReply::Accepted(result)).unwrap();
+        }
+    });
+    let mut call = |method: &str, cmd: &mut Command, at: i64| {
+        let digest = hex(&Sha256::digest(cmd.payload.as_bytes()));
+        let message = serde_json::json!([method, cmd.scope.context(), digest]).to_string();
+        cmd.signature = hex(signer.sign(message.as_bytes()).as_ref());
+        let req = crate::parse_request_envelope(
+            &serde_json::json!({
+                "type":"request", "protocol":"reach-rpc", "version":"1.0",
+                "requestId":nonce().unwrap(), "sessionId":session, "method":method, "params":cmd
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dispatcher.dispatch(&mut ctx, &req, at)
+    };
+    cmd.scope.mode = "pending".into();
+    cmd.scope.challenge.clear();
+    cmd.scope.use_until = 0;
+    cmd.payload.clear();
+    cmd.scope.expires_at = now.ms + 1_800_001;
+    assert_eq!(
+        call("credential.prepare", &mut cmd, start).unwrap_err(),
+        "PERMISSION_DENIED"
+    );
+    cmd.scope.expires_at -= 1;
+    assert_eq!(
+        call("credential.prepare", &mut cmd, start + 300_000).unwrap_err(),
+        "PERMISSION_DENIED"
+    );
+    let probe = call("credential.prepare", &mut cmd, start).unwrap();
+    cmd.payload = probe["epoch"].as_str().unwrap().into();
+    let prepared = call("credential.prepare", &mut cmd, start).unwrap();
+    worker.join().unwrap();
+    cmd.scope.mode = "once".into();
+    cmd.scope.challenge = prepared["challenge"].as_str().unwrap().into();
+    cmd.scope.use_until = now.ms + 300_001;
+    cmd.payload = "11".repeat(49);
+    assert_eq!(
+        call("credential.deposit", &mut cmd, start).unwrap_err(),
+        "PERMISSION_DENIED"
+    );
+    cmd.payload.clear();
+    assert_eq!(
+        call("credential.invoke", &mut cmd, start).unwrap_err(),
+        "PERMISSION_DENIED"
+    );
 }
