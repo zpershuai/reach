@@ -16,6 +16,7 @@ function healthySnapshot() {
   return data;
 }
 it("lists offline devices with their age and detail link", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(100_000);
   const data = healthySnapshot();
   data.engines[0].session.status = "none";
   data.engines[0].lastSeenAt = Date.now() - 6000;
