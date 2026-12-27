@@ -3,6 +3,7 @@ import { z } from "zod";
 import { Attempt, currentAttempt, newRef, type Execution } from "./mcp/rpc-diagnostics.js";
 import { VaultAudit } from "./console-api/vault-audit.js";
 import { navigation } from "./mcp/elicitation.js";
+import { noteRejection, type Rejection } from "./mcp/elicitation-diagnostics.js";
 import type { Assignment, CredentialPolicy, DesktopDelivery } from "./console-api/credential-policy.js";
 import type { CallerContext, GatewayEvents } from "./console-api/events.js";
 import {
@@ -323,12 +324,19 @@ export class CredentialCoordinator {
     const { engineId, principalId, policyRevision, sessionId } = route;
     const assignment = this.policy.find({ ...params, principalId, engineId });
     if (!assignment || !route.current()) return { error: "PERMISSION_DENIED" };
-    const mode = params.consumerId === "desktop" && params.operation === "unlock"
-      ? this.delivery.get(principalId) ?? "legacy" : "legacy";
-    const navigate = mode === "legacy" ? undefined : navigation.getStore();
-    if (mode === "required" && !navigate) return unavailable();
-    if (navigate && (!route.grant || route.grant.subject !== assignment.approverId || !route.grant.active()))
+    const desktop = params.consumerId === "desktop" && params.operation === "unlock";
+    const mode = desktop ? this.delivery.get(principalId) ?? "legacy" : "legacy";
+    const reject = (reason: Rejection) => {
+      if (desktop) noteRejection(reason);
       return unavailable();
+    };
+    const navigate = mode === "legacy" ? undefined : navigation.getStore();
+    if (mode === "required" && !navigate) return reject("navigation_unavailable");
+    if (navigate) {
+      if (!route.grant) return reject("grant_missing");
+      if (route.grant.subject !== assignment.approverId) return reject("approver_mismatch");
+      if (!route.grant.active()) return reject("grant_inactive");
+    }
     const times = (this.starts.get(principalId) ?? []).filter((t) => t > this.now() - 60000);
     const all = [...this.entries.values()];
     const active = all.filter((e) => !terminal.has(e.phase));
@@ -354,7 +362,7 @@ export class CredentialCoordinator {
     if (test && route.renewLease) route.lease = route.renewLease();
     const windowMs = test ? DESKTOP_TEST_MS : 300000;
     const expiresAt = Math.min(route.lease, this.now() + windowMs);
-    if (!(expiresAt > this.now())) return unavailable();
+    if (!(expiresAt > this.now())) return reject("lease_expired");
     const scope: Scope = {
       engineId,
       principalId,
@@ -387,17 +395,16 @@ export class CredentialCoordinator {
     this.entries.set(scope.authorizationId, e);
     const attempt = currentAttempt();
     if (attempt) attempt.operationRef = e.operationRef;
+    let failure: Rejection = "prepare_failed";
     try {
       const probe = await this.send(e, "credential.prepare");
       if (!("epoch" in probe) || this.now() >= expiresAt) throw new Error();
       const prep = await this.send(e, "credential.prepare", probe.epoch);
-      if (
-        !("recipient" in prep) ||
-        !this.current(e) ||
-        this.now() >= expiresAt ||
-        createHash("sha256").update(Buffer.from(prep.recipient, "hex")).digest("hex") !== keyId
-      )
-        throw new Error();
+      if (!("recipient" in prep)) throw new Error();
+      failure = "request_invalidated";
+      if (!this.current(e) || this.now() >= expiresAt) throw new Error();
+      failure = "recipient_mismatch";
+      if (createHash("sha256").update(Buffer.from(prep.recipient, "hex")).digest("hex") !== keyId) throw new Error();
       e.canSave = !navigate && prep.canSave;
       e.record = navigate ? undefined : prep.record;
       e.recipient = prep.recipient;
@@ -405,13 +412,19 @@ export class CredentialCoordinator {
       e.phase = "requested";
       const approvalUrl = this.origin + "/console/#vault/" + e.locator;
       if (!navigate) return { ...this.view(e), approvalUrl };
+      failure = "approval_origin_invalid";
       const destination = new URL(approvalUrl);
       if (destination.protocol !== "https:" || destination.origin !== this.origin ||
           destination.href !== approvalUrl || destination.pathname !== "/console/" ||
           destination.hash !== "#vault/" + e.locator || !token.safeParse(e.locator).success)
         throw new Error();
       const live = () => e.phase === "requested" && this.now() < expiresAt && this.current(e);
-      if (!live() || !await navigate(approvalUrl, expiresAt, live) || !live()) throw new Error();
+      failure = "request_invalidated";
+      if (!live()) throw new Error();
+      failure = "navigation_incomplete";
+      if (!await navigate(approvalUrl, expiresAt, live)) throw new Error();
+      failure = "request_invalidated";
+      if (!live()) throw new Error();
       e.awaitingNavigation = false;
       return { authorizationId: scope.authorizationId, state: "requested", expiresAt, approvalDelivery: "elicitation" };
     } catch (cause) {
@@ -421,7 +434,7 @@ export class CredentialCoordinator {
         this.entries.delete(scope.authorizationId);
         this.revoke(e);
       }
-      return unavailable();
+      return reject(failure);
     }
   }
   async call(route: CredentialRoute, action: Action, input: unknown): Promise<PublicResult> {

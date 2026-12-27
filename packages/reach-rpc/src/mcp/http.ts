@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { navigation, UrlExchange } from "./elicitation.js";
+import { logDesktopFailure, logInitialize } from "./elicitation-diagnostics.js";
 import { Attempt, currentAttempt, httpFailure } from "./rpc-diagnostics.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -13,10 +14,13 @@ import { ConfigurationError } from "../diagnostics.js";
 
 const VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"];
 
-export function supportsUrl(version: string, capabilities: object): boolean {
+function declaresUrl(capabilities: object): boolean {
   const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-  return version === "2025-11-25" && object(capabilities) &&
+  return object(capabilities) &&
     object(capabilities.elicitation) && object(capabilities.elicitation.url);
+}
+export function supportsUrl(version: string, capabilities: object): boolean {
+  return version === "2025-11-25" && declaresUrl(capabilities);
 }
 const MAX_BODY = 64 * 1024;
 
@@ -43,6 +47,8 @@ interface HttpSession {
   pool?: OwnerPool;
   retireReason?: "delete" | "idle" | "shutdown" | "console";
   version: string;
+  initializeDiagnosticId: string;
+  urlDeclared: boolean;
   urlCapable: boolean;
   server: RemoteMcpServer;
   pending?: UrlExchange;
@@ -422,11 +428,14 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
         const id = randomUUID();
         const clientLabel = `${client.name} ${client.version}`.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64).trim() || "MCP client";
         const pool = oauthClient ? attachPool(principal, clientLabel) : undefined;
-        session = { id, principal, pool, version: negotiated, urlCapable: supportsUrl(negotiated, params.capabilities),
+        session = { id, principal, pool, version: negotiated, initializeDiagnosticId: parent.id,
+          urlDeclared: declaresUrl(params.capabilities), urlCapable: supportsUrl(negotiated, params.capabilities),
           server: new RemoteMcpServer(authorizedEngines, (message) => output.getStore()!.push(message), negotiated, clientLabel, id, pool?.clients,
             verified ? method => options.authorization!.canMethod(principal, method) : undefined, verified?.id),
           tail: Promise.resolve(), queued: 0, reading: 0, lastUsed: Date.now(), notifications: new McpNotifications() };
         sessions.set(session.id, session);
+        logInitialize(parent, client.name, VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : "other",
+          negotiated, session.urlDeclared, session.urlCapable);
         options.events?.emit("client.connected", { caller: session.server.caller });
         response.setHeader("mcp-session-id", session.id);
       } else {
@@ -465,6 +474,7 @@ export function createMcpHttpHandler(engines: ReadonlyMap<string, EngineApi>, co
                 }
               }, receive);
             } else await receive();
+            if (message.method === "tools/call") logDesktopFailure(child, message.params, current);
             // Validation and grant failures can finish before the forwarder.
             if (message.method === "tools/call" && !child.terminal && child.evidence) {
               const denied = ["rejected", "not_sent"].includes(child.evidence.execution);

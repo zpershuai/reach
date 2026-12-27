@@ -279,6 +279,8 @@ Run `node scripts/elicitation-probe.mjs` from a checkout with Node 24. Register 
 
 The probe and the Gateway for `required` OAuth principals select `2025-11-25` for the entire session, even when the client offers `2025-06-18`. Compare `offered` and `negotiated` in the probe output. Confirm that the client continues with the negotiated version and declares `elicitation.url`. An empty `elicitation` object or `form` alone cannot enable URL prompts.
 
+Starting with Gateway `0.12.3`, match `initializeDiagnosticId` in the operator log event `mcp.desktop.rejected` to `diagnosticId` in `mcp.initialize`. Check the client family (`other` when unknown), `offered`, `negotiated`, `urlDeclared` and `urlCapable`. The reason `url_capability_missing` indicates no valid URL declaration. For `grant_missing` or `approver_mismatch`, check the OAuth grant and approver binding. Desktop preparation errors produce `prepare_failed`. An incomplete exchange (`navigation_incomplete`) cannot establish whether the client displayed a prompt. These events omit raw client names, tokens, approval URLs and exchange contents.
+
 Call `probe_navigation` with empty arguments in Codex and ChatGPT separately. Check that the prompt shows the full https://example.com/ destination before any visit. Verify there is no prefetch, navigation stays in an isolated browser and conversation results contain no URL or page data. Try accept, decline, dismiss and a 25-second timeout separately. Accept must return before the browser interaction finishes. Record timing and observations privately. Mark missing evidence unverified and leave that path disabled. Remove the temporary registration and stop the probe.
 
 ### Account eligibility for desktop navigation
