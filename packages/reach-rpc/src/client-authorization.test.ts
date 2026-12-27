@@ -46,11 +46,14 @@ async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "p
     otherExecutor: access.create("Other executor fixture", now + 60_000, [{ engineId: "engine-a", workspace: "scripts", read: false, write: false, execute: true }]),
   };
   access.close(); store.close();
+  const diagnostics: string[] = [];
   const gateway = createGateway({
     desktopTestEngine: options.desktopTestEngine,
     desktopApproval: desktopDelivery(options.delivery && JSON.stringify([["oauth:example-client", options.delivery]])),
     mcp: { maxSessions: options.maxSessions, sessionIdleMs: options.desktopTestEngine ? 300 : undefined },
-    credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined, logger: () => {}, now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
+    credentialSigningKey: options.vault ? generateKeyPairSync("ed25519").privateKey : undefined,
+    logger: line => { if (line.includes('"event":"mcp.')) diagnostics.push(line); },
+    now: clock, heartbeatIntervalSeconds: options.skills ? 1 : undefined,
     authentication: { controllerToken: owner, engineToken: engineTokens["engine-a"], engineId: "engine-a" },
     engines: [{ engineId: "engine-b", engineToken: engineTokens["engine-b"] }],
     console: { dataDir: directory, publicOrigin: "https://gateway.example.com", setupToken: "fixture-setup", trustedProxies: [], retentionDays: 30 },
@@ -137,9 +140,10 @@ async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "p
     return socket;
   };
   const rpc = (token: string, method: string, params: Record<string, unknown>, permission?: { grantId: string }, engineId = "engine-a") => post(token, `/session/rpc?engineId=${engineId}`, { requestId: randomUUID(), method, params, permission, principalId: "controller" });
-  const mcp = async (token: string, urlCapable = false, protocolVersion = urlCapable ? "2025-11-25" : "2025-06-18") => {
+  const mcp = async (token: string, urlCapable = false, protocolVersion = urlCapable ? "2025-11-25" : "2025-06-18",
+    clientInfo = { name: "controller", version: "fixture" }, capabilities: object = urlCapable ? { elicitation: { url: {} } } : {}) => {
     const baseHeaders = { ...headers(token), accept: "application/json, text/event-stream" };
-    const initialized = await fetch(url + "/mcp", { method: "POST", headers: baseHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion, capabilities: urlCapable ? { elicitation: { url: {} } } : {}, clientInfo: { name: "controller", version: "fixture" } } }) });
+    const initialized = await fetch(url + "/mcp", { method: "POST", headers: baseHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion, capabilities, clientInfo } }) });
     assert.equal(initialized.status, 200, await initialized.clone().text());
     const { result } = await initialized.json() as { result: { protocolVersion: string } };
     const sessionHeaders = { ...baseHeaders, "mcp-session-id": initialized.headers.get("mcp-session-id")!, "mcp-protocol-version": result.protocolVersion };
@@ -147,10 +151,10 @@ async function fixture(options: { maxSessions?: number; delivery?: "legacy" | "p
     const request = (method: string, params?: unknown) => fetch(url + "/mcp", { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) });
     const notified = await fetch(url + "/mcp", { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
     assert.equal(notified.status, 202);
-    return { request, tool: (name: string, args: unknown = {}) => request("tools/call", { name, arguments: args }),
+    return { request, initializeId: initialized.headers.get("x-reach-diagnostic-id"), tool: (name: string, args: unknown = {}) => request("tools/call", { name, arguments: args }),
       get lastRequestId() { return id; }, sessionHeaders };
   };
-  return { directory, url, clients, events: gateway.events!, forwarded, post, status, waitFor, engine, rpc, mcp, consoleCall, setup, advance: (ms: number) => { now += ms; },
+  return { directory, url, clients, diagnostics, events: gateway.events!, forwarded, post, status, waitFor, engine, rpc, mcp, consoleCall, setup, advance: (ms: number) => { now += ms; },
     setPolicy: (id: string, permissions: unknown) => {
       const database = new ConsoleStore(directory); const manager = new ClientAccess(database, () => now, () => {});
       try { manager.setPolicy(id, permissions); } finally { manager.close(); database.close(); }
@@ -1265,6 +1269,38 @@ async function desktopClient(t: import("node:test").TestContext, delivery: "lega
   return { f, c, token, issue, start, store };
 }
 
+test("private desktop diagnostics correlate the failing call with its own negotiation and redact client data", async t => {
+  const { f, token, issue, start } = await desktopClient(t, "required");
+  const form = await f.mcp(token, false, "2025-06-18", { name: "Claude-Code", version: "sentinel" },
+    { elicitation: { form: { password: "sentinel" } } });
+  const unbound = await f.mcp(issue("unbound", null), true, "sentinel", { name: "Claude-Code sentinel", version: "sentinel" });
+  const events = () => f.diagnostics.map(line => JSON.parse(line));
+  assert.deepEqual(events().slice(-2), [
+    { event: "mcp.initialize", diagnosticId: form.initializeId, client: "claude", offered: "2025-06-18",
+      negotiated: "2025-11-25", urlDeclared: false, urlCapable: false },
+    { event: "mcp.initialize", diagnosticId: unbound.initializeId, client: "other", offered: "other",
+      negotiated: "2025-11-25", urlDeclared: true, urlCapable: true },
+  ]);
+  for (const [client, reason] of [[form, "url_capability_missing"], [unbound, "grant_missing"]] as const) {
+    const response = await client.tool("credential_request", unlockArgs);
+    const body = await response.text();
+    assert.match(body, /CREDENTIAL_UNAVAILABLE/);
+    assert.ok(!body.includes(reason));
+    assert.deepEqual(events().at(-1), {
+      event: "mcp.desktop.rejected", diagnosticId: response.headers.get("x-reach-diagnostic-id"),
+      initializeDiagnosticId: client.initializeId, reason,
+    });
+  }
+  assert.equal(f.forwarded.length, 0);
+  const { locator, answer, finish } = await start();
+  assert.equal((await answer({ action: "decline" })).status, 202);
+  assert.equal(await finish(), "CREDENTIAL_UNAVAILABLE");
+  assert.equal(events().at(-1).reason, "navigation_incomplete");
+  for (const value of [token, locator, "sentinel", "#vault", "decline", unlock.target, form.sessionHeaders["mcp-session-id"]])
+    assert.ok(!f.diagnostics.join("").includes(value));
+  assert.doesNotMatch(JSON.stringify(f.events.replay(0)), /url_capability_missing|grant_missing|navigation_incomplete/);
+});
+
 test("required desktop delivery has no legacy ingress bypass or effect on login", async t => {
   const { f, c, token, issue } = await desktopClient(t, "required");
   const legacy = await f.mcp(token);
@@ -1282,6 +1318,7 @@ test("required desktop delivery has no legacy ingress bypass or effect on login"
   assert.match(await (await unbound.tool("credential_request", unlockArgs)).text(), /CREDENTIAL_UNAVAILABLE/);
   assert.match(await (await c.tool("credential_request", { ...unlockArgs, subject: 1 })).text(), /INVALID_PARAMS/);
   assert.match(await (await c.tool("credential_request", { ...unlockArgs, target: "foreign" })).text(), /PERMISSION_DENIED/);
+  assert.equal(JSON.parse(f.diagnostics.at(-1)!).reason, "policy_denied");
   const { sessionId } = await f.status(token);
   const direct = await f.post(token, "/session/credential?engineId=engine-a", { sessionId, action: "request", params: unlock });
   assert.deepEqual(await direct.json(), { error: "CREDENTIAL_UNAVAILABLE" });

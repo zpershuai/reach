@@ -282,6 +282,8 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 探针和 `required` 模式的 OAuth 主体对整个会话只协商 `2025-11-25`，即使客户端最初提出 `2025-06-18`。对照探针输出的 `offered` 和 `negotiated`，确认客户端后续请求采用协商版本，并声明 `elicitation.url`。仅发送空的 `elicitation` 对象或只声明 `form` 均无法启用 URL 提示。
 
+从 Gateway `0.12.3` 起，在服务端日志中用 `mcp.desktop.rejected` 的 `initializeDiagnosticId` 对应 `mcp.initialize` 的 `diagnosticId`。查看客户端类别（未识别时为 `other`）、`offered`、`negotiated`、`urlDeclared` 和 `urlCapable`。`url_capability_missing` 表示客户端未声明有效的 URL 能力，`grant_missing` 和 `approver_mismatch` 表示需核对 OAuth 授权与审批人绑定，`prepare_failed` 表示桌面准备失败，`navigation_incomplete` 表示弹窗交互未完成，无法据此断定客户端是否显示了弹窗。日志不包含原始客户端名称、令牌、审批链接或交互内容。
+
 分别在 Codex 和 ChatGPT 用空参数调用 `probe_navigation`。检查访问前是否显示完整的 https://example.com/ 地址。确认客户端不会预取页面，浏览器环境独立，对话结果不含链接或网页数据。分开验证接受、拒绝、关闭和等待 25 秒超时。接受应在浏览器交互结束前返回。私下记录耗时和观察结果，缺少证据的路径标为未验证并保持禁用。完成后移除临时配置并停止探针。
 
 ### 桌面导航的账户条件

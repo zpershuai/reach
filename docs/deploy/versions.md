@@ -2,7 +2,9 @@
 
 English | [简体中文](versions_cn.md)
 
-MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.1`, Gateway `0.12.2` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.1`, Gateway `0.12.3` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+
+Gateway `0.12.3` records MCP version negotiation, URL capability and desktop unlock request failures in operator logs. Client errors and approval policy are unchanged.
 
 Gateway `0.12.2` and Engine `0.6.1` keep sessions alive during slow replies. Gateway bounds MCP sessions per fixed token and fixes concurrent sign-in throttling. Engine honors `!` in search-root `.gitignore` rules and evicts the oldest unfinished query when another needs its slot. Gateway and stdio MCP `0.6.1` describe search exclusions and report oversized ignore rules.
 
@@ -43,7 +45,7 @@ All components use reach-rpc/1.0; optional additions are ignored by older compon
 
 | Combination | Status | Limits/result |
 | --- | --- | --- |
-| Gateway 0.12.2 + Engine 0.6.1 + stdio MCP 0.6.1 | Current | Configure a skill directory and grant access. Select a device and refresh the tool list. HTTP MCP ships with Gateway. |
+| Gateway 0.12.3 + Engine 0.6.1 + stdio MCP 0.6.1 | Current | Configure a skill directory and grant access. Select a device and refresh the tool list. HTTP MCP ships with Gateway. |
 | Gateway 0.7.x + Engine 0.3.x | Supported | Dynamic workspaces, generation revocation, execution metadata |
 | Gateway 0.7.x + Engine 0.2.x | Supported with reduction | File operations work; no generations, grants revoked only on removal, no JSON hot reload |
 | Gateway 0.5–0.6 + Engine 0.3.x | Compatible, discouraged | File operations work; same-name root replacement leaves old grants up to five minutes. Upgrade Gateway first |
@@ -81,7 +83,7 @@ Example:
 {
   "mcpVersion": "0.6.1",
   "deviceId": "engine-a",
-  "gatewayVersion": "0.12.2",
+  "gatewayVersion": "0.12.3",
   "engineVersion": "0.6.1"
 }
 ```
@@ -95,7 +97,7 @@ engineVersion is last reported, not current online proof. After Gateway restart 
 For a changed Gateway/MCP package, for example:
 
 ```bash
-npm --prefix packages/reach-rpc version 0.12.2 --no-git-tag-version
+npm --prefix packages/reach-rpc version 0.12.3 --no-git-tag-version
 npm --prefix packages/grok-bot-mcp-connector version 0.6.1 --no-git-tag-version
 ```
 
