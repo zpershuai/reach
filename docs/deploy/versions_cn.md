@@ -2,7 +2,9 @@
 
 [English](versions.md) | 简体中文
 
-MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.6.2`、Gateway `0.14.0` 和独立 stdio MCP Connector `0.6.1`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
+MCP、Engine、Gateway 各自维护独立的 SemVer 版本。当前基线为 Engine `0.6.3`、Gateway `0.14.1` 和独立 stdio MCP Connector `0.6.1`。修复递增 patch，向后兼容的功能递增 minor，破坏性变更递增 major。仅更新实际变化的组件。
+
+Engine 和 Linux Vault `0.6.3` 配合 Gateway `0.14.1`，让桌面解锁从申请到单次使用共用原来的 30 分钟截止时间。每次操作都要求原会话仍然有效。
 
 Engine `0.6.2` 修复了 Gateway `0.14.0` 发起桌面审批时的租约检查。桌面待审批请求可跨多次续租。提交和使用凭据仍受当前租约约束。空闲心跳成功后重置之前的重连退避时间。
 

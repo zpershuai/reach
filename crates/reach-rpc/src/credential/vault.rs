@@ -247,7 +247,7 @@ impl Vault {
                 _ => false,
             })?;
         }
-        let use_limit = Self::limit(self.desktop_test_engine.as_deref(), s, 60_000);
+        let use_limit = s.desktop_wait_ms().unwrap_or(60_000);
         let e = self.entries.get_mut(&id).ok_or_else(denied)?;
         let mut pending = s.clone();
         pending.mode = "pending".into();
@@ -371,13 +371,13 @@ mod tests {
         }
     }
     #[test]
-    fn desktop_test_window_is_scoped_and_does_not_renew() {
+    fn desktop_window_is_scoped_and_does_not_renew() {
         let (_, mut reg, start, mut c) = setup();
         let after = |ms| Now {
             ms: start.ms + ms,
             tick: start.tick + Duration::from_millis(ms),
         };
-        let mut vault = Vault::default().with_desktop_test_engine(Some(c.scope.engine_id.clone()));
+        let mut vault = Vault::default();
         assert_eq!(vault.prepare_timeout(&c.scope), 300_000);
         reg.consumer_id = "desktop".into();
         reg.operation = "unlock".into();
@@ -395,7 +395,7 @@ mod tests {
         let mut once = c.clone();
         once.scope.challenge = pending["challenge"].as_str().unwrap().into();
         once.scope.mode = "once".into();
-        once.scope.use_until = once.scope.expires_at;
+        once.scope.use_until = once.scope.expires_at - 1;
         assert!(normal
             .apply(request("deposit", &once), &reg, after(600_000))
             .is_err());

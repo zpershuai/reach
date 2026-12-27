@@ -282,7 +282,7 @@ fn credential_authority_precedes_ipc() {
 }
 
 #[test]
-fn desktop_prepare_spans_renewals_but_use_requires_the_live_lease() {
+fn desktop_deadline_spans_renewals_but_each_call_requires_a_live_lease() {
     use super::vault::{Now, Vault};
     use crate::{runtime::SessionContext, SessionDispatcher, WorkspaceFilesystem};
     use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -309,7 +309,7 @@ fn desktop_prepare_spans_renewals_but_use_requires_the_live_lease() {
     let worker = std::thread::spawn(move || {
         let mut ledger = Vault::default();
         let epoch = nonce().unwrap();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let LocalRequest::Rpc { request } = recv(&vault).unwrap();
             let reg = conf.authorize(&request).unwrap();
             let result = ledger.exchange(&epoch, request, reg, now).unwrap();
@@ -347,18 +347,20 @@ fn desktop_prepare_spans_renewals_but_use_requires_the_live_lease() {
     let probe = call("credential.prepare", &mut cmd, start).unwrap();
     cmd.payload = probe["epoch"].as_str().unwrap().into();
     let prepared = call("credential.prepare", &mut cmd, start).unwrap();
-    worker.join().unwrap();
     cmd.scope.mode = "once".into();
     cmd.scope.challenge = prepared["challenge"].as_str().unwrap().into();
-    cmd.scope.use_until = now.ms + 300_001;
+    cmd.scope.use_until = cmd.scope.expires_at;
     cmd.payload = "11".repeat(49);
     assert_eq!(
-        call("credential.deposit", &mut cmd, start).unwrap_err(),
+        call("credential.deposit", &mut cmd, start + 300_000).unwrap_err(),
         "PERMISSION_DENIED"
     );
+    call("credential.deposit", &mut cmd, start + 120_000).unwrap();
     cmd.payload.clear();
     assert_eq!(
-        call("credential.invoke", &mut cmd, start).unwrap_err(),
+        call("credential.invoke", &mut cmd, start + 300_000).unwrap_err(),
         "PERMISSION_DENIED"
     );
+    call("credential.invoke", &mut cmd, start + 190_000).unwrap();
+    worker.join().unwrap();
 }

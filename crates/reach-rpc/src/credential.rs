@@ -39,7 +39,10 @@ pub struct Binding {
 }
 impl Binding {
     pub(crate) fn desktop_wait_ms(&self) -> Option<u64> {
-        (self.mode == "pending" && self.consumer_id == "desktop" && self.operation == "unlock")
+        (self.consumer_id == "desktop"
+            && self.operation == "unlock"
+            && (self.mode == "pending"
+                || (self.mode == "once" && self.use_until == self.expires_at)))
             .then_some(30 * 60 * 1000)
     }
 
