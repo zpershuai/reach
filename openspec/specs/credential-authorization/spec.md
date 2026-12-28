@@ -131,11 +131,6 @@ The Gateway MUST select a single approval interface for an assigned desktop unlo
 - **THEN** the credential request tool references the approval resource and desktop delivery is app
 - **AND** the card opens only the configured HTTPS console inbox on a user gesture, without passing a locator or accepting secrets
 
-#### Scenario: Tool discovery and execution use separate sessions
-- **WHEN** the host renders a cached approval card for a valid desktop console receipt
-- **THEN** the card offers the configured fixed inbox if the receipt URL matches it exactly
-- **AND** opening it requires a user gesture and never resubmits the request or approves it
-
 #### Scenario: Native prompt
 - **WHEN** a bound OAuth client lacks card support and accepts an eligible URL prompt
 - **THEN** delivery is elicitation and no additional inbox request is created
@@ -144,6 +139,14 @@ The Gateway MUST select a single approval interface for an assigned desktop unlo
 - **WHEN** an authorized client cannot display either interface
 - **THEN** delivery is console and the Agent SHALL display approvalsUrl as a clickable link to the configured HTTPS /console/approvals page without credentials, query, fragment or authorization parameters
 - **AND** only the designated recently authenticated administrator can list active inbox requests and review them, including requests presented by card
+
+### Requirement: Approval card compatibility across sessions
+The approval card SHALL support valid console and app receipts even when the host discovers the resource on another connection. It MUST only request navigation to the configured HTTPS inbox on a user gesture.
+
+#### Scenario: Tool discovery and execution use separate sessions
+- **WHEN** the host renders a cached approval card for a valid desktop console receipt
+- **THEN** the card offers the configured fixed inbox if the receipt URL matches it exactly
+- **AND** opening it requires a user gesture and never resubmits the request or approves it
 
 ### Requirement: Bounded desktop approval wait
 The Gateway SHALL automatically renew only the original authorized Engine session while a desktop unlock awaits approval or its single use, without requiring polls. The shared deadline MUST be fixed at creation and MUST NOT exceed 30 minutes. Other operations MUST retain their existing limits.
