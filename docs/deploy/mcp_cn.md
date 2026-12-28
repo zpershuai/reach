@@ -294,7 +294,7 @@ HTTP 调用 `list_skills({deviceId:"engine-a"})`。若仍在连接，轮询 devi
 
 - `app` 表示客户端声明了 `extensions["io.modelcontextprotocol/ui"].mimeTypes` 包含 `text/html;profile=mcp-app`。卡片只打开受信控制台的固定路径 `/console/approvals`。若未显示，请手动打开同一列表。
 - `elicitation` 表示客户端接受了 URL 导航。拒绝或超时后不能自动重试。
-- `console` 时，Agent 必须把 `approvalsUrl` 原样展示为可点击的「待审批」链接，并说明截止时间。只接受配置的 HTTPS 控制台固定路径 `/console/approvals`，不得附加凭据、申请编号、查询参数或片段。请用户在页面核对目标，再批准或拒绝。
+- `console` 时，Agent 必须把 `approvalsUrl` 原样展示为可点击的「待审批」链接，并说明截止时间。只接受配置的 HTTPS 控制台固定路径 `/console/approvals`，不得附加凭据、申请编号、查询参数或片段。若客户端通过另一条连接展示卡片，卡片核对地址后也可打开同一页面。请用户在页面核对目标，再批准或拒绝。
 
 等待期间 Gateway 自动续租，最长 30 分钟。原会话中返回的 `state=expired` 表示授权到期，`SESSION_EXPIRED` 表示 Engine 会话租约或空闲时间到期。两种情况都应停止等待，不能自动重发。
 

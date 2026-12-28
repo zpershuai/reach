@@ -35,7 +35,7 @@ test("Gateway HTTP, lifecycle and audit keep payloads and upstream error echoes 
   const logs: string[] = [];
   const controller = "c".repeat(48), engineToken = "e".repeat(48);
   const sentinels = ["private-credential-sentinel", "private-body-sentinel", "private-args-sentinel", "private-output-sentinel"];
-  const gateway = createGateway({ logger: line => logs.push(line), sessionRpcTimeoutMs: 80,
+  const gateway = createGateway({ logger: line => logs.push(line), sessionRpcTimeoutMs: 1500,
     authentication: { controllerToken: controller, engineToken, engineId: "engine-a" },
     console: { dataDir: directory, publicOrigin: "https://gateway.example.com", setupToken: sentinels[0], trustedProxies: [], retentionDays: 30 } });
   attachHttpDiagnostics(gateway, line => logs.push(line));

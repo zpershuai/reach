@@ -2,7 +2,9 @@
 
 English | [简体中文](versions_cn.md)
 
-MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.3`, Gateway `0.14.1` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+MCP, Engine and Gateway use independent SemVer versions. The current baseline is Engine `0.6.3`, Gateway `0.14.2` and stdio MCP Connector `0.6.1`. Increment patch for fixes, minor for compatible features and major for breaking changes. Update only changed components.
+
+Gateway `0.14.2` lets approval cards recognize desktop receipts from a separate tool session. The button opens only the configured Approvals page.
 
 Engine and Linux Vault `0.6.3` with Gateway `0.14.1` share one desktop unlock deadline across review, approval and one-time use. Every call requires the original live session.
 
