@@ -131,6 +131,11 @@ The Gateway MUST select a single approval interface for an assigned desktop unlo
 - **THEN** the credential request tool references the approval resource and desktop delivery is app
 - **AND** the card opens only the configured HTTPS console inbox on a user gesture, without passing a locator or accepting secrets
 
+#### Scenario: Tool discovery and execution use separate sessions
+- **WHEN** the host renders a cached approval card for a valid desktop console receipt
+- **THEN** the card offers the configured fixed inbox if the receipt URL matches it exactly
+- **AND** opening it requires a user gesture and never resubmits the request or approves it
+
 #### Scenario: Native prompt
 - **WHEN** a bound OAuth client lacks card support and accepts an eligible URL prompt
 - **THEN** delivery is elicitation and no additional inbox request is created

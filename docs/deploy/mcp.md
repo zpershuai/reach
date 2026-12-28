@@ -291,7 +291,7 @@ Use a dedicated single-user OAuth client. Fresh consent records the verified con
 
 - `app` means the client advertised `text/html;profile=mcp-app` in `extensions["io.modelcontextprotocol/ui"].mimeTypes`. The card only opens the trusted console at `/console/approvals`. If it fails to render, open the same list manually.
 - `elicitation` means the client accepted URL navigation. Never resubmit after decline or timeout.
-- For `console`, show `approvalsUrl` verbatim as a clickable Approvals link and include the deadline. Accept only the configured HTTPS console at `/console/approvals`. Never append credentials, request IDs, query parameters or fragments. Ask the user to check the target before approving or denying.
+- For `console`, show `approvalsUrl` verbatim as a clickable Approvals link and include the deadline. Accept only the configured HTTPS console at `/console/approvals`. Never append credentials, request IDs, query parameters or fragments. If a separate host session displays a card, it can open the same fixed page after checking the URL. Ask the user to check the target before approving or denying.
 
 Gateway renews the waiting session for up to 30 minutes. In a live session, `state=expired` indicates authorization expiry. `SESSION_EXPIRED` indicates an Engine lease or idle timeout. Stop waiting in either case and never resubmit automatically.
 
